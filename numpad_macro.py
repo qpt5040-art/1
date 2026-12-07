@@ -1,0 +1,513 @@
+"""
+넘버패드 키보드 매크로 (Windows)
+
+설치:  pip install pynput
+실행:  python numpad_macro.py
+
+[기능]
+- 매크로를 여러 개 만들 수 있고(탭), 매크로마다 F1~F12 단축키를 따로 지정합니다.
+  단축키를 누르면 시작, 다시 누르면 정지. 다른 매크로 단축키를 누르면
+  실행 중이던 매크로는 멈추고 새 매크로가 시작됩니다.
+- 매크로는 '단계' 목록입니다. 단계마다
+    키 / 동작 / 연속 횟수 / 대기시간(ms) 을 정합니다.
+    동작:  누르기      = 눌렀다 바로 뗌 (연속 횟수만큼 반복)
+           누른 채 유지 = 키를 누른 상태로 둠 (뗄 때까지 계속 눌림)
+           떼기        = 눌러둔 키를 뗌
+  한 바퀴가 끝나면(또는 정지하면) 아직 눌려 있는 키는 자동으로 모두 뗍니다.
+- Num Lock도 일반 키처럼 단계에 넣을 수 있고, 버튼/단축키로 따로 켜고 끌 수도 있습니다.
+
+[예시]  매크로 1 (F5):  5, 6, 7, 8 누른 채 유지 -> Num Lock 누르기 -> (자동으로 5~8 뗌)
+        매크로 2 (F6):  Num Lock -> Num 4 -> Num Lock
+"""
+
+import ctypes
+import threading
+import tkinter as tk
+from tkinter import ttk, messagebox
+
+from pynput import keyboard
+from pynput.keyboard import Controller, Key, KeyCode
+
+VK_NUMLOCK = 0x90
+
+KEY_MAP = {
+    "Num Lock": VK_NUMLOCK,
+    "Num 0": 0x60, "Num 1": 0x61, "Num 2": 0x62, "Num 3": 0x63,
+    "Num 4": 0x64, "Num 5": 0x65, "Num 6": 0x66, "Num 7": 0x67,
+    "Num 8": 0x68, "Num 9": 0x69,
+    "Num +": 0x6B, "Num -": 0x6D, "Num *": 0x6A, "Num /": 0x6F,
+    "Num .": 0x6E,
+}
+KEY_NAMES = list(KEY_MAP.keys())
+
+TAP, HOLD, RELEASE = "누르기", "누른 채 유지", "떼기"
+ACTIONS = [TAP, HOLD, RELEASE]
+
+F_KEYS = {f"F{i}": getattr(Key, f"f{i}") for i in range(1, 13)}
+NONE_LABEL = "사용 안 함"
+
+
+# ---------------- NumLock 제어 (Windows API) ----------------
+def numlock_is_on() -> bool:
+    try:
+        return bool(ctypes.windll.user32.GetKeyState(VK_NUMLOCK) & 1)
+    except Exception:
+        return False
+
+
+def numlock_event(up: bool):
+    try:
+        flags = 0x0001 | (0x0002 if up else 0)  # EXTENDEDKEY | KEYUP
+        ctypes.windll.user32.keybd_event(VK_NUMLOCK, 0x45, flags, 0)
+    except Exception:
+        pass
+
+
+def toggle_numlock():
+    numlock_event(False)
+    numlock_event(True)
+
+
+def read_int(var, name, minimum=0):
+    try:
+        v = int(var.get())
+        if v < minimum:
+            raise ValueError
+        return v
+    except (ValueError, tk.TclError):
+        raise ValueError(f"'{name}' 값이 올바르지 않습니다. ({minimum} 이상의 정수)")
+
+
+# =====================================================================
+#  매크로 하나(탭 하나)
+# =====================================================================
+class MacroPanel(ttk.Frame):
+    def __init__(self, parent, name, hotkey, steps=None):
+        super().__init__(parent)
+        self.name = name
+
+        self.hotkey_var = tk.StringVar(value=hotkey)
+        self.loop_var = tk.StringVar(value="1")
+        self.start_delay_var = tk.StringVar(value="500")
+        self.hold_var = tk.StringVar(value="30")
+        self.bulk_var = tk.StringVar(value="100")
+
+        self.steps = []  # {"key","action","count","delay"} 각각 StringVar
+        self._build()
+        for s in steps or [("Num 1", TAP, "1", "100")]:
+            self.add_step(*s)
+
+    def _build(self):
+        pad = {"padx": 6, "pady": 3}
+
+        top = ttk.Frame(self)
+        top.pack(fill="x", padx=4, pady=(6, 2))
+
+        ttk.Label(top, text="시작/정지 단축키").grid(row=0, column=0, **pad)
+        ttk.Combobox(top, textvariable=self.hotkey_var, values=list(F_KEYS.keys()),
+                     width=5, state="readonly").grid(row=0, column=1, **pad)
+        ttk.Label(top, text="전체 반복 (0=무한)").grid(row=0, column=2, **pad)
+        ttk.Entry(top, textvariable=self.loop_var, width=6).grid(row=0, column=3, **pad)
+
+        ttk.Label(top, text="시작 전 대기(ms)").grid(row=1, column=0, **pad)
+        ttk.Entry(top, textvariable=self.start_delay_var, width=7).grid(row=1, column=1, **pad)
+        ttk.Label(top, text="'누르기' 유지(ms)").grid(row=1, column=2, **pad)
+        ttk.Entry(top, textvariable=self.hold_var, width=6).grid(row=1, column=3, **pad)
+
+        holder = ttk.Frame(self)
+        holder.pack(fill="x", padx=4, pady=4)
+        self.canvas = tk.Canvas(holder, height=200, width=500, highlightthickness=0)
+        scroll = ttk.Scrollbar(holder, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=scroll.set)
+        self.canvas.pack(side="left", fill="x", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        self.inner = ttk.Frame(self.canvas)
+        self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
+        self.inner.bind("<Configure>",
+                        lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self._on_wheel))
+        self.canvas.bind("<Leave>", lambda e: self.canvas.unbind_all("<MouseWheel>"))
+
+        tools = ttk.Frame(self)
+        tools.pack(fill="x", padx=4, pady=(0, 6))
+        ttk.Button(tools, text="+ 단계 추가", command=lambda: self.add_step()).pack(side="left")
+        ttk.Button(tools, text="단계 전체 삭제", command=self.clear_steps).pack(side="left", padx=4)
+        ttk.Label(tools, text="  대기 일괄:").pack(side="left")
+        ttk.Entry(tools, textvariable=self.bulk_var, width=6).pack(side="left", padx=2)
+        ttk.Button(tools, text="적용", command=self._apply_bulk).pack(side="left")
+
+    def _on_wheel(self, event):
+        self.canvas.yview_scroll(int(-event.delta / 120), "units")
+
+    # ---- 단계 편집 ----
+    def add_step(self, key="Num 1", action=TAP, count="1", delay="100"):
+        self.steps.append({
+            "key": tk.StringVar(value=key),
+            "action": tk.StringVar(value=action),
+            "count": tk.StringVar(value=count),
+            "delay": tk.StringVar(value=delay),
+        })
+        self._render()
+        self.after(50, lambda: self.canvas.yview_moveto(1.0))
+
+    def clear_steps(self):
+        self.steps.clear()
+        self._render()
+
+    def _move(self, idx, d):
+        j = idx + d
+        if 0 <= j < len(self.steps):
+            self.steps[idx], self.steps[j] = self.steps[j], self.steps[idx]
+            self._render()
+
+    def _remove(self, idx):
+        self.steps.pop(idx)
+        self._render()
+
+    def _apply_bulk(self):
+        try:
+            v = read_int(self.bulk_var, "대기 일괄")
+        except ValueError as e:
+            messagebox.showerror("오류", str(e))
+            return
+        for st in self.steps:
+            st["delay"].set(str(v))
+
+    def _render(self):
+        for w in self.inner.winfo_children():
+            w.destroy()
+
+        heads = ["순서", "키", "동작", "연속 횟수", "다음까지 대기(ms)"]
+        for c, t in enumerate(heads):
+            ttk.Label(self.inner, text=t).grid(row=0, column=c, padx=4, pady=2)
+
+        for idx, st in enumerate(self.steps):
+            r = idx + 1
+            ttk.Label(self.inner, text=str(r)).grid(row=r, column=0, padx=4)
+            ttk.Combobox(self.inner, textvariable=st["key"], values=KEY_NAMES,
+                         width=9, state="readonly").grid(row=r, column=1, padx=4, pady=1)
+
+            act = ttk.Combobox(self.inner, textvariable=st["action"], values=ACTIONS,
+                               width=11, state="readonly")
+            act.grid(row=r, column=2, padx=4)
+
+            spin = ttk.Spinbox(self.inner, from_=1, to=9999, textvariable=st["count"], width=6)
+            spin.grid(row=r, column=3, padx=4)
+
+            def sync(event=None, st=st, spin=spin):
+                spin.configure(state="normal" if st["action"].get() == TAP else "disabled")
+
+            act.bind("<<ComboboxSelected>>", sync)
+            sync()
+
+            ttk.Entry(self.inner, textvariable=st["delay"], width=9).grid(row=r, column=4, padx=4)
+            ttk.Button(self.inner, text="▲", width=3,
+                       command=lambda i=idx: self._move(i, -1)).grid(row=r, column=5)
+            ttk.Button(self.inner, text="▼", width=3,
+                       command=lambda i=idx: self._move(i, 1)).grid(row=r, column=6)
+            ttk.Button(self.inner, text="✕", width=3,
+                       command=lambda i=idx: self._remove(i)).grid(row=r, column=7, padx=(0, 4))
+
+    # ---- 실행용 데이터 수집 ----
+    def collect(self):
+        hold = read_int(self.hold_var, "'누르기' 유지")
+        loops = read_int(self.loop_var, "전체 반복")
+        start_delay = read_int(self.start_delay_var, "시작 전 대기")
+
+        steps = []
+        for i, st in enumerate(self.steps, start=1):
+            vk = KEY_MAP[st["key"].get()]
+            action = st["action"].get()
+            count = read_int(st["count"], f"{i}번 연속 횟수", 1) if action == TAP else 1
+            delay = read_int(st["delay"], f"{i}번 대기시간")
+            steps.append((vk, action, count, delay))
+
+        if not steps:
+            raise ValueError("단계를 하나 이상 추가하세요.")
+        return steps, hold, loops, start_delay
+
+
+# =====================================================================
+#  앱 전체
+# =====================================================================
+class MacroApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        root.title("넘버패드 매크로")
+        root.resizable(False, False)
+
+        self.controller = Controller()
+        self.panels = []
+        self.panel_counter = 0
+        self.current = None  # 실행 중인 매크로 정보 dict
+
+        # 리스너 스레드에서 tkinter 변수를 직접 읽지 않도록 복사본을 둔다
+        self._hotkey_map = []       # [(Key, panel)]
+        self._numlock_key = None
+        self._down_keys = set()
+
+        self._build_ui()
+
+        # 예시 매크로 2개 (필요 없으면 삭제/수정하세요)
+        self.add_panel(hotkey="F5", steps=[
+            ("Num 5", HOLD, "1", "50"),
+            ("Num 6", HOLD, "1", "50"),
+            ("Num 7", HOLD, "1", "50"),
+            ("Num 8", HOLD, "1", "50"),
+            ("Num Lock", TAP, "1", "100"),
+        ])
+        self.add_panel(hotkey="F6", steps=[
+            ("Num Lock", TAP, "1", "100"),
+            ("Num 4", TAP, "1", "100"),
+            ("Num Lock", TAP, "1", "100"),
+        ])
+
+        self.listener = keyboard.Listener(on_press=self._on_press, on_release=self._on_release)
+        self.listener.daemon = True
+        self.listener.start()
+
+        self._refresh_numlock_status()
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ---------------- UI ----------------
+    def _build_ui(self):
+        pad = {"padx": 8, "pady": 4}
+
+        nl = ttk.LabelFrame(self.root, text="NumLock")
+        nl.grid(row=0, column=0, sticky="ew", **pad)
+
+        self.numlock_status_var = tk.StringVar(value="")
+        self.numlock_label = tk.Label(nl, textvariable=self.numlock_status_var,
+                                      font=("맑은 고딕", 10, "bold"), width=12)
+        self.numlock_label.grid(row=0, column=0, **pad)
+        ttk.Button(nl, text="켜기/끄기", command=self._on_numlock_click).grid(row=0, column=1, **pad)
+        ttk.Label(nl, text="단축키").grid(row=0, column=2, **pad)
+        self.numlock_hotkey_var = tk.StringVar(value=NONE_LABEL)
+        ttk.Combobox(nl, textvariable=self.numlock_hotkey_var,
+                     values=[NONE_LABEL] + list(F_KEYS.keys()),
+                     width=8, state="readonly").grid(row=0, column=3, **pad)
+        self.numlock_hotkey_var.trace_add("write", lambda *a: self._rebuild_hotkeys())
+
+        mid = ttk.LabelFrame(self.root, text="매크로 (탭마다 단축키가 따로 있어요)")
+        mid.grid(row=1, column=0, sticky="ew", **pad)
+
+        self.notebook = ttk.Notebook(mid)
+        self.notebook.pack(fill="x", padx=4, pady=4)
+
+        btns = ttk.Frame(mid)
+        btns.pack(fill="x", padx=4, pady=(0, 6))
+        ttk.Button(btns, text="+ 매크로 추가", command=lambda: self.add_panel()).pack(side="left")
+        ttk.Button(btns, text="현재 매크로 삭제", command=self.delete_panel).pack(side="left", padx=4)
+
+        bottom = ttk.Frame(self.root)
+        bottom.grid(row=2, column=0, sticky="ew", **pad)
+        self.status_var = tk.StringVar(value="● 정지됨")
+        self.status_label = tk.Label(bottom, textvariable=self.status_var, fg="gray",
+                                     font=("맑은 고딕", 11, "bold"))
+        self.status_label.pack(side="left", padx=8)
+        ttk.Button(bottom, text="현재 탭 시작 / 정지",
+                   command=lambda: self.toggle_panel(self._selected_panel())).pack(side="right", padx=4)
+
+    # ---------------- 매크로 탭 관리 ----------------
+    def _free_hotkey(self):
+        used = {p.hotkey_var.get() for p in self.panels}
+        for n in list(range(5, 13)) + [1, 2, 3, 4]:
+            if f"F{n}" not in used:
+                return f"F{n}"
+        return "F5"
+
+    def add_panel(self, hotkey=None, steps=None):
+        self.panel_counter += 1
+        name = f"매크로 {self.panel_counter}"
+        panel = MacroPanel(self.notebook, name, hotkey or self._free_hotkey(), steps)
+        self.panels.append(panel)
+        self.notebook.add(panel, text=self._tab_title(panel))
+        self.notebook.select(panel)
+        panel.hotkey_var.trace_add("write", lambda *a, p=panel: self._on_hotkey_changed(p))
+        self._rebuild_hotkeys()
+
+    def delete_panel(self):
+        panel = self._selected_panel()
+        if panel is None:
+            return
+        if len(self.panels) == 1:
+            messagebox.showinfo("알림", "매크로는 최소 1개가 필요합니다.")
+            return
+        if self.current and self.current["panel"] is panel:
+            self.stop()
+        self.notebook.forget(panel)
+        self.panels.remove(panel)
+        panel.destroy()
+        self._rebuild_hotkeys()
+
+    def _selected_panel(self):
+        try:
+            return self.root.nametowidget(self.notebook.select())
+        except Exception:
+            return None
+
+    def _tab_title(self, panel):
+        return f"{panel.name} ({panel.hotkey_var.get()})"
+
+    def _on_hotkey_changed(self, panel):
+        self.notebook.tab(panel, text=self._tab_title(panel))
+        self._rebuild_hotkeys()
+
+    def _rebuild_hotkeys(self):
+        self._hotkey_map = [(F_KEYS[p.hotkey_var.get()], p) for p in self.panels
+                            if p.hotkey_var.get() in F_KEYS]
+        self._numlock_key = F_KEYS.get(self.numlock_hotkey_var.get())
+
+    # ---------------- NumLock ----------------
+    def _on_numlock_click(self):
+        toggle_numlock()
+        self.root.after(100, self._refresh_numlock_status)
+
+    def _refresh_numlock_status(self):
+        if numlock_is_on():
+            self.numlock_status_var.set("● 켜짐")
+            self.numlock_label.config(fg="green")
+        else:
+            self.numlock_status_var.set("● 꺼짐")
+            self.numlock_label.config(fg="gray")
+        self.root.after(500, self._refresh_numlock_status)
+
+    # ---------------- 전역 단축키 ----------------
+    def _on_press(self, key):
+        if key in self._down_keys:      # 키 반복 입력 무시 (꾹 눌러도 한 번만)
+            return
+        self._down_keys.add(key)
+
+        for hk, panel in self._hotkey_map:
+            if key == hk:
+                self.root.after(0, lambda p=panel: self.toggle_panel(p))
+                return
+
+        if self._numlock_key is not None and key == self._numlock_key:
+            toggle_numlock()
+
+    def _on_release(self, key):
+        self._down_keys.discard(key)
+
+    # ---------------- 실행 제어 ----------------
+    def toggle_panel(self, panel):
+        if panel is None or panel not in self.panels:
+            return
+
+        if self.current and self.current["panel"] is panel:
+            self.stop()
+            return
+
+        try:
+            params = panel.collect()
+        except ValueError as e:
+            messagebox.showerror("입력 오류", f"[{panel.name}] {e}")
+            return
+
+        if self.current:                # 다른 매크로가 돌고 있으면 먼저 멈춤
+            self.stop(wait=True)
+
+        run = {"panel": panel, "event": threading.Event(), "thread": None}
+        run["thread"] = threading.Thread(target=self._run, args=(run, *params), daemon=True)
+        self.current = run
+        self._set_status(panel)
+        run["thread"].start()
+
+    def stop(self, wait=False):
+        run = self.current
+        if not run:
+            return
+        run["event"].set()
+        if wait and run["thread"] is not None:
+            run["thread"].join(timeout=1.0)
+        self.current = None
+        self._set_status(None)
+
+    def _set_status(self, panel):
+        if panel is not None:
+            self.status_var.set(f"● 실행 중: {panel.name}")
+            self.status_label.config(fg="green")
+        else:
+            self.status_var.set("● 정지됨")
+            self.status_label.config(fg="gray")
+
+    # ---------------- 키 입력 ----------------
+    def _key_down(self, vk):
+        if vk == VK_NUMLOCK:
+            numlock_event(False)
+        else:
+            self.controller.press(KeyCode.from_vk(vk))
+
+    def _key_up(self, vk):
+        if vk == VK_NUMLOCK:
+            numlock_event(True)
+        else:
+            self.controller.release(KeyCode.from_vk(vk))
+
+    def _run(self, run, steps, hold_ms, loops, start_delay_ms):
+        stop = run["event"]
+        wait = stop.wait
+        held = set()   # 지금 눌려 있는 키
+
+        try:
+            if wait(start_delay_ms / 1000):
+                return
+
+            rounds = 0
+            while not stop.is_set():
+                for vk, action, count, delay_ms in steps:
+                    if stop.is_set():
+                        break
+
+                    if action == TAP:
+                        for _ in range(count):
+                            if stop.is_set():
+                                break
+                            self._key_down(vk)
+                            wait(hold_ms / 1000)
+                            self._key_up(vk)
+                            if wait(delay_ms / 1000):
+                                break
+
+                    elif action == HOLD:
+                        if vk not in held:
+                            self._key_down(vk)
+                            held.add(vk)
+                        wait(delay_ms / 1000)
+
+                    else:  # RELEASE
+                        if vk in held:
+                            self._key_up(vk)
+                            held.discard(vk)
+                        wait(delay_ms / 1000)
+
+                # 한 바퀴 끝: 아직 눌린 키는 모두 뗌
+                for vk in list(held):
+                    self._key_up(vk)
+                held.clear()
+
+                rounds += 1
+                if loops and rounds >= loops:
+                    break
+        finally:
+            for vk in list(held):       # 정지/오류 시에도 키가 눌린 채 남지 않게
+                self._key_up(vk)
+            if not stop.is_set():
+                self.root.after(0, lambda: self._on_finished(run))
+
+    def _on_finished(self, run):
+        if self.current is run:
+            self.current = None
+            self._set_status(None)
+
+    def _on_close(self):
+        self.stop(wait=True)
+        self.listener.stop()
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    MacroApp(root)
+    root.mainloop()
