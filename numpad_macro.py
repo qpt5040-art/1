@@ -16,11 +16,18 @@
   한 바퀴가 끝나면(또는 정지하면) 아직 눌려 있는 키는 자동으로 모두 뗍니다.
 - Num Lock도 일반 키처럼 단계에 넣을 수 있고, 버튼/단축키로 따로 켜고 끌 수도 있습니다.
 
+[설정 저장]
+- 창을 닫을 때, 매크로를 시작할 때, '설정 저장' 버튼을 누를 때 자동으로 저장되고
+  다음 실행 때 그대로 불러옵니다.  (저장 위치: %APPDATA%\\NumpadMacro\\settings.json)
+
 [예시]  매크로 1 (F5):  5, 6, 7, 8 누른 채 유지 -> Num Lock 누르기 -> (자동으로 5~8 뗌)
         매크로 2 (F6):  Num Lock -> Num 4 -> Num Lock
 """
 
 import ctypes
+import json
+import os
+import re
 import threading
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -68,6 +75,13 @@ def toggle_numlock():
     numlock_event(True)
 
 
+def settings_path():
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    folder = os.path.join(base, "NumpadMacro")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, "settings.json")
+
+
 def read_int(var, name, minimum=0):
     try:
         v = int(var.get())
@@ -82,7 +96,7 @@ def read_int(var, name, minimum=0):
 #  매크로 하나(탭 하나)
 # =====================================================================
 class MacroPanel(ttk.Frame):
-    def __init__(self, parent, name, hotkey, steps=None):
+    def __init__(self, parent, name, hotkey, steps=None, options=None):
         super().__init__(parent)
         self.name = name
 
@@ -92,10 +106,30 @@ class MacroPanel(ttk.Frame):
         self.hold_var = tk.StringVar(value="30")
         self.bulk_var = tk.StringVar(value="100")
 
+        if options:
+            self.loop_var.set(str(options.get("loop", "1")))
+            self.start_delay_var.set(str(options.get("start_delay", "500")))
+            self.hold_var.set(str(options.get("hold", "30")))
+            self.bulk_var.set(str(options.get("bulk", "100")))
+
         self.steps = []  # {"key","action","count","delay"} 각각 StringVar
         self._build()
-        for s in steps or [("Num 1", TAP, "1", "100")]:
+        if steps is None:
+            steps = [("Num 1", TAP, "1", "100")]
+        for s in steps:
             self.add_step(*s)
+
+    def to_dict(self):
+        return {
+            "name": self.name,
+            "hotkey": self.hotkey_var.get(),
+            "loop": self.loop_var.get(),
+            "start_delay": self.start_delay_var.get(),
+            "hold": self.hold_var.get(),
+            "bulk": self.bulk_var.get(),
+            "steps": [[st["key"].get(), st["action"].get(),
+                       st["count"].get(), st["delay"].get()] for st in self.steps],
+        }
 
     def _build(self):
         pad = {"padx": 6, "pady": 3}
@@ -249,19 +283,20 @@ class MacroApp:
 
         self._build_ui()
 
-        # 예시 매크로 2개 (필요 없으면 삭제/수정하세요)
-        self.add_panel(hotkey="F5", steps=[
-            ("Num 5", HOLD, "1", "50"),
-            ("Num 6", HOLD, "1", "50"),
-            ("Num 7", HOLD, "1", "50"),
-            ("Num 8", HOLD, "1", "50"),
-            ("Num Lock", TAP, "1", "100"),
-        ])
-        self.add_panel(hotkey="F6", steps=[
-            ("Num Lock", TAP, "1", "100"),
-            ("Num 4", TAP, "1", "100"),
-            ("Num Lock", TAP, "1", "100"),
-        ])
+        # 저장된 설정이 있으면 불러오고, 없으면 예시 매크로 2개로 시작
+        if not self.load_settings():
+            self.add_panel(hotkey="F5", steps=[
+                ("Num 5", HOLD, "1", "50"),
+                ("Num 6", HOLD, "1", "50"),
+                ("Num 7", HOLD, "1", "50"),
+                ("Num 8", HOLD, "1", "50"),
+                ("Num Lock", TAP, "1", "100"),
+            ])
+            self.add_panel(hotkey="F6", steps=[
+                ("Num Lock", TAP, "1", "100"),
+                ("Num 4", TAP, "1", "100"),
+                ("Num Lock", TAP, "1", "100"),
+            ])
 
         self.listener = keyboard.Listener(on_press=self._on_press, on_release=self._on_release)
         self.listener.daemon = True
@@ -306,8 +341,11 @@ class MacroApp:
         self.status_label = tk.Label(bottom, textvariable=self.status_var, fg="gray",
                                      font=("맑은 고딕", 11, "bold"))
         self.status_label.pack(side="left", padx=8)
+        self.saved_var = tk.StringVar(value="")
+        tk.Label(bottom, textvariable=self.saved_var, fg="#1a7f1a").pack(side="left")
         ttk.Button(bottom, text="현재 탭 시작 / 정지",
                    command=lambda: self.toggle_panel(self._selected_panel())).pack(side="right", padx=4)
+        ttk.Button(bottom, text="설정 저장", command=self._save_clicked).pack(side="right", padx=4)
 
     # ---------------- 매크로 탭 관리 ----------------
     def _free_hotkey(self):
@@ -317,10 +355,15 @@ class MacroApp:
                 return f"F{n}"
         return "F5"
 
-    def add_panel(self, hotkey=None, steps=None):
-        self.panel_counter += 1
-        name = f"매크로 {self.panel_counter}"
-        panel = MacroPanel(self.notebook, name, hotkey or self._free_hotkey(), steps)
+    def add_panel(self, hotkey=None, steps=None, name=None, options=None):
+        if name:
+            m = re.search(r"(\d+)$", name)
+            if m:
+                self.panel_counter = max(self.panel_counter, int(m.group(1)))
+        else:
+            self.panel_counter += 1
+            name = f"매크로 {self.panel_counter}"
+        panel = MacroPanel(self.notebook, name, hotkey or self._free_hotkey(), steps, options)
         self.panels.append(panel)
         self.notebook.add(panel, text=self._tab_title(panel))
         self.notebook.select(panel)
@@ -358,6 +401,49 @@ class MacroApp:
         self._hotkey_map = [(F_KEYS[p.hotkey_var.get()], p) for p in self.panels
                             if p.hotkey_var.get() in F_KEYS]
         self._numlock_key = F_KEYS.get(self.numlock_hotkey_var.get())
+
+    # ---------------- 설정 저장 / 불러오기 ----------------
+    def save_settings(self):
+        try:
+            sel = self._selected_panel()
+            data = {
+                "numlock_hotkey": self.numlock_hotkey_var.get(),
+                "selected": self.panels.index(sel) if sel in self.panels else 0,
+                "macros": [p.to_dict() for p in self.panels],
+            }
+            with open(settings_path(), "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            return True
+        except Exception:
+            return False
+
+    def load_settings(self):
+        try:
+            with open(settings_path(), encoding="utf-8") as f:
+                data = json.load(f)
+
+            nl = data.get("numlock_hotkey", NONE_LABEL)
+            if nl == NONE_LABEL or nl in F_KEYS:
+                self.numlock_hotkey_var.set(nl)
+
+            for m in data.get("macros", []):
+                steps = [tuple(s) for s in m.get("steps", [])
+                         if len(s) == 4 and s[0] in KEY_MAP and s[1] in ACTIONS]
+                hk = m.get("hotkey")
+                self.add_panel(hotkey=hk if hk in F_KEYS else None, steps=steps,
+                               name=m.get("name"), options=m)
+
+            sel = data.get("selected", 0)
+            if isinstance(sel, int) and 0 <= sel < len(self.panels):
+                self.notebook.select(self.panels[sel])
+        except Exception:
+            pass
+        return len(self.panels) > 0
+
+    def _save_clicked(self):
+        ok = self.save_settings()
+        self.saved_var.set("✔ 저장됨" if ok else "저장 실패")
+        self.root.after(2000, lambda: self.saved_var.set(""))
 
     # ---------------- NumLock ----------------
     def _on_numlock_click(self):
@@ -404,6 +490,8 @@ class MacroApp:
         except ValueError as e:
             messagebox.showerror("입력 오류", f"[{panel.name}] {e}")
             return
+
+        self.save_settings()            # 실행할 때마다 현재 설정을 자동 저장
 
         if self.current:                # 다른 매크로가 돌고 있으면 먼저 멈춤
             self.stop(wait=True)
@@ -502,6 +590,7 @@ class MacroApp:
             self._set_status(None)
 
     def _on_close(self):
+        self.save_settings()
         self.stop(wait=True)
         self.listener.stop()
         self.root.destroy()
