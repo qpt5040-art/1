@@ -16,6 +16,13 @@
   한 바퀴가 끝나면(또는 정지하면) 아직 눌려 있는 키는 자동으로 모두 뗍니다.
 - Num Lock도 일반 키처럼 단계에 넣을 수 있고, 버튼/단축키로 따로 켜고 끌 수도 있습니다.
 
+[넘락 원리]
+- 넘패드 키를 누른 채 NumLock을 눌러 끄면, 키를 뗄 때 윈도우가 '숫자키 뗌'이 아니라
+  '방향키 뗌'으로 처리해서 게임은 그 키가 계속 눌린 걸로 압니다.
+- 그래서 순서가  (넘패드 키 누름) -> (NumLock 누름) -> (넘패드 키 뗌)  이어야 하고,
+  키를 뗄 때도 실제 키보드처럼 스캔코드로 보내야 합니다. ('게임 호환 모드')
+- 풀려면 NumLock을 다시 눌러 켜고, 해당 키를 한 번 누르거나 '모두 떼기'를 쓰세요.
+
 [설정 저장]
 - 창을 닫을 때, 매크로를 시작할 때, '설정 저장' 버튼을 누를 때 자동으로 저장되고
   다음 실행 때 그대로 불러옵니다.  (저장 위치: %APPDATA%\\NumpadMacro\\settings.json)
@@ -75,6 +82,69 @@ def toggle_numlock():
     numlock_event(True)
 
 
+# ---------------- 스캔코드 방식 키 입력 (실제 키보드와 같은 방식) ----------------
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_SCANCODE = 0x0008
+
+# 넘패드 가상키 -> (스캔코드, 확장키 여부)
+SCAN = {
+    0x60: (0x52, False), 0x61: (0x4F, False), 0x62: (0x50, False), 0x63: (0x51, False),
+    0x64: (0x4B, False), 0x65: (0x4C, False), 0x66: (0x4D, False), 0x67: (0x47, False),
+    0x68: (0x48, False), 0x69: (0x49, False),
+    0x6E: (0x53, False), 0x6B: (0x4E, False), 0x6D: (0x4A, False),
+    0x6A: (0x37, False), 0x6F: (0x35, True),
+}
+
+_ULONG_PTR = ctypes.POINTER(ctypes.c_ulong)
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", ctypes.c_ushort), ("wScan", ctypes.c_ushort),
+                ("dwFlags", ctypes.c_ulong), ("time", ctypes.c_ulong),
+                ("dwExtraInfo", _ULONG_PTR)]
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long),
+                ("mouseData", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong), ("dwExtraInfo", _ULONG_PTR)]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", ctypes.c_ulong), ("wParamL", ctypes.c_ushort),
+                ("wParamH", ctypes.c_ushort)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT), ("hi", _HARDWAREINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_ulong), ("u", _INPUTUNION)]
+
+
+def send_scan(vk, up):
+    """넘패드 키를 '스캔코드'로 보냅니다. 넘락 상태에 따라 윈도우가 숫자키/방향키로
+    해석하므로, 실제 키보드를 누르고 뗄 때와 똑같이 동작합니다. 성공하면 True."""
+    info = SCAN.get(vk)
+    if info is None:
+        return False
+    try:
+        scan, ext = info
+        flags = KEYEVENTF_SCANCODE
+        if ext:
+            flags |= KEYEVENTF_EXTENDEDKEY
+        if up:
+            flags |= KEYEVENTF_KEYUP
+        inp = _INPUT()
+        inp.type = 1  # INPUT_KEYBOARD
+        inp.u.ki = _KEYBDINPUT(0, scan, flags, 0, None)
+        return ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp)) == 1
+    except Exception:
+        return False
+
+
 def settings_path():
     base = os.environ.get("APPDATA") or os.path.expanduser("~")
     folder = os.path.join(base, "NumpadMacro")
@@ -105,8 +175,10 @@ class MacroPanel(ttk.Frame):
         self.start_delay_var = tk.StringVar(value="500")
         self.hold_var = tk.StringVar(value="30")
         self.bulk_var = tk.StringVar(value="100")
+        self.release_var = tk.BooleanVar(value=True)
 
         if options:
+            self.release_var.set(bool(options.get("release_end", True)))
             self.loop_var.set(str(options.get("loop", "1")))
             self.start_delay_var.set(str(options.get("start_delay", "500")))
             self.hold_var.set(str(options.get("hold", "30")))
@@ -127,6 +199,7 @@ class MacroPanel(ttk.Frame):
             "start_delay": self.start_delay_var.get(),
             "hold": self.hold_var.get(),
             "bulk": self.bulk_var.get(),
+            "release_end": bool(self.release_var.get()),
             "steps": [[st["key"].get(), st["action"].get(),
                        st["count"].get(), st["delay"].get()] for st in self.steps],
         }
@@ -147,6 +220,9 @@ class MacroPanel(ttk.Frame):
         ttk.Entry(top, textvariable=self.start_delay_var, width=7).grid(row=1, column=1, **pad)
         ttk.Label(top, text="'누르기' 유지(ms)").grid(row=1, column=2, **pad)
         ttk.Entry(top, textvariable=self.hold_var, width=6).grid(row=1, column=3, **pad)
+        ttk.Checkbutton(top, text="한 바퀴 끝나면 눌린 키 떼기",
+                        variable=self.release_var).grid(row=2, column=0, columnspan=4,
+                                                        sticky="w", **pad)
 
         holder = ttk.Frame(self)
         holder.pack(fill="x", padx=4, pady=4)
@@ -259,7 +335,7 @@ class MacroPanel(ttk.Frame):
 
         if not steps:
             raise ValueError("단계를 하나 이상 추가하세요.")
-        return steps, hold, loops, start_delay
+        return steps, hold, loops, start_delay, bool(self.release_var.get())
 
 
 # =====================================================================
@@ -280,6 +356,8 @@ class MacroApp:
         self._hotkey_map = []       # [(Key, panel)]
         self._numlock_key = None
         self._down_keys = set()
+        self._release_key = None
+        self._scan_mode = True
 
         self._build_ui()
 
@@ -294,7 +372,7 @@ class MacroApp:
             ])
             self.add_panel(hotkey="F6", steps=[
                 ("Num Lock", TAP, "1", "100"),
-                ("Num 4", TAP, "1", "100"),
+                ("Num 4", HOLD, "1", "50"),
                 ("Num Lock", TAP, "1", "100"),
             ])
 
@@ -323,6 +401,21 @@ class MacroApp:
                      values=[NONE_LABEL] + list(F_KEYS.keys()),
                      width=8, state="readonly").grid(row=0, column=3, **pad)
         self.numlock_hotkey_var.trace_add("write", lambda *a: self._rebuild_hotkeys())
+
+        ttk.Label(nl, text="눌린 키 정리").grid(row=1, column=0, **pad)
+        ttk.Button(nl, text="모두 떼기", command=self.release_all).grid(row=1, column=1, **pad)
+        ttk.Label(nl, text="단축키").grid(row=1, column=2, **pad)
+        self.release_hotkey_var = tk.StringVar(value=NONE_LABEL)
+        ttk.Combobox(nl, textvariable=self.release_hotkey_var,
+                     values=[NONE_LABEL] + list(F_KEYS.keys()),
+                     width=8, state="readonly").grid(row=1, column=3, **pad)
+        self.release_hotkey_var.trace_add("write", lambda *a: self._rebuild_hotkeys())
+
+        self.scan_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(nl, text="게임 호환 모드 (스캔코드 방식, 권장)",
+                        variable=self.scan_var).grid(row=2, column=0, columnspan=4,
+                                                     sticky="w", **pad)
+        self.scan_var.trace_add("write", lambda *a: self._rebuild_hotkeys())
 
         mid = ttk.LabelFrame(self.root, text="매크로 (탭마다 단축키가 따로 있어요)")
         mid.grid(row=1, column=0, sticky="ew", **pad)
@@ -401,6 +494,8 @@ class MacroApp:
         self._hotkey_map = [(F_KEYS[p.hotkey_var.get()], p) for p in self.panels
                             if p.hotkey_var.get() in F_KEYS]
         self._numlock_key = F_KEYS.get(self.numlock_hotkey_var.get())
+        self._release_key = F_KEYS.get(self.release_hotkey_var.get())
+        self._scan_mode = bool(self.scan_var.get())
 
     # ---------------- 설정 저장 / 불러오기 ----------------
     def save_settings(self):
@@ -408,6 +503,8 @@ class MacroApp:
             sel = self._selected_panel()
             data = {
                 "numlock_hotkey": self.numlock_hotkey_var.get(),
+                "release_hotkey": self.release_hotkey_var.get(),
+                "scan_mode": bool(self.scan_var.get()),
                 "selected": self.panels.index(sel) if sel in self.panels else 0,
                 "macros": [p.to_dict() for p in self.panels],
             }
@@ -425,6 +522,11 @@ class MacroApp:
             nl = data.get("numlock_hotkey", NONE_LABEL)
             if nl == NONE_LABEL or nl in F_KEYS:
                 self.numlock_hotkey_var.set(nl)
+
+            rl = data.get("release_hotkey", NONE_LABEL)
+            if rl == NONE_LABEL or rl in F_KEYS:
+                self.release_hotkey_var.set(rl)
+            self.scan_var.set(bool(data.get("scan_mode", True)))
 
             for m in data.get("macros", []):
                 steps = [tuple(s) for s in m.get("steps", [])
@@ -472,6 +574,9 @@ class MacroApp:
 
         if self._numlock_key is not None and key == self._numlock_key:
             toggle_numlock()
+
+        if self._release_key is not None and key == self._release_key:
+            self.root.after(0, self.release_all)
 
     def _on_release(self, key):
         self._down_keys.discard(key)
@@ -524,16 +629,29 @@ class MacroApp:
     def _key_down(self, vk):
         if vk == VK_NUMLOCK:
             numlock_event(False)
-        else:
+        elif not (self._scan_mode and send_scan(vk, False)):
             self.controller.press(KeyCode.from_vk(vk))
 
     def _key_up(self, vk):
         if vk == VK_NUMLOCK:
             numlock_event(True)
-        else:
+        elif not (self._scan_mode and send_scan(vk, True)):
             self.controller.release(KeyCode.from_vk(vk))
 
-    def _run(self, run, steps, hold_ms, loops, start_delay_ms):
+    def release_all(self):
+        """넘락으로 눌려 있는 상태를 포함해, 넘패드 키를 전부 떼는 신호를 보냅니다."""
+        for vk in KEY_MAP.values():
+            if vk == VK_NUMLOCK:
+                continue
+            try:
+                self.controller.release(KeyCode.from_vk(vk))
+            except Exception:
+                pass
+            send_scan(vk, True)
+        self.saved_var.set("✔ 모두 뗌")
+        self.root.after(2000, lambda: self.saved_var.set(""))
+
+    def _run(self, run, steps, hold_ms, loops, start_delay_ms, release_end=True):
         stop = run["event"]
         wait = stop.wait
         held = set()   # 지금 눌려 있는 키
@@ -570,17 +688,19 @@ class MacroApp:
                             held.discard(vk)
                         wait(delay_ms / 1000)
 
-                # 한 바퀴 끝: 아직 눌린 키는 모두 뗌
-                for vk in list(held):
-                    self._key_up(vk)
+                # 한 바퀴 끝: 설정에 따라 아직 눌린 키를 뗌
+                if release_end:
+                    for vk in list(held):
+                        self._key_up(vk)
                 held.clear()
 
                 rounds += 1
                 if loops and rounds >= loops:
                     break
         finally:
-            for vk in list(held):       # 정지/오류 시에도 키가 눌린 채 남지 않게
-                self._key_up(vk)
+            if release_end:             # 정지/오류 시에도 키가 눌린 채 남지 않게
+                for vk in list(held):
+                    self._key_up(vk)
             if not stop.is_set():
                 self.root.after(0, lambda: self._on_finished(run))
 
