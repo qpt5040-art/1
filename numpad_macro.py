@@ -16,6 +16,21 @@
   한 바퀴가 끝나면(또는 정지하면) 아직 눌려 있는 키는 자동으로 모두 뗍니다.
 - Num Lock도 일반 키처럼 단계에 넣을 수 있고, 버튼/단축키로 따로 켜고 끌 수도 있습니다.
 
+[동작 종류]
+    누르기         = 눌렀다 바로 뗌 (연속 횟수만큼, 매번 '대기'를 둠)
+    누른 채 유지   = 누른 상태로 두고 '대기' 후 다음 단계로
+    떼기           = 눌러둔 키를 뗌
+    시간만큼 누름  = 키를 누르고 '대기/누름(ms)' 동안 유지했다가 떼고 바로 다음 단계
+                     (예: → 키를 800ms 동안 눌러 이동)
+  '주기(바퀴)' = N바퀴에 한 번만 실행 (1이면 매 바퀴). 버프/회복처럼 가끔 쓰는 키용.
+
+[시작 전 정리]
+- 넘락 매크로는 끝나면 NumLock이 '꺼진' 상태로 남고, 게임은 5~8이 눌려 있다고 기억합니다.
+  그 상태에서 다시 실행하면 넘패드 키가 방향키로 동작해 캐릭터가 움직입니다.
+- '시작 전 정리'를 켜면 매번 시작할 때 NumLock을 켜고 이 매크로의 키를 먼저 떼서
+  (알트탭으로 풀던 것과 같은 효과) 항상 같은 상태에서 시작합니다.
+  이 옵션을 켠 매크로는 첫 단계에 Num Lock 누르기를 넣지 마세요.
+
 [넘락 원리]
 - 넘패드 키를 누른 채 NumLock을 눌러 끄면, 키를 뗄 때 윈도우가 '숫자키 뗌'이 아니라
   '방향키 뗌'으로 처리해서 게임은 그 키가 계속 눌린 걸로 압니다.
@@ -52,10 +67,46 @@ KEY_MAP = {
     "Num +": 0x6B, "Num -": 0x6D, "Num *": 0x6A, "Num /": 0x6F,
     "Num .": 0x6E,
 }
+
+# ---- 게임용 일반 키 (방향키, 스페이스, 글자, 윗줄 숫자 등) ----
+EXTRA_SCAN = {}   # vk -> (스캔코드, 확장키 여부)
+
+
+def _add_key(name, vk, scan, ext=False):
+    KEY_MAP[name] = vk
+    EXTRA_SCAN[vk] = (scan, ext)
+
+
+_add_key("↑ 위", 0x26, 0x48, True)
+_add_key("↓ 아래", 0x28, 0x50, True)
+_add_key("← 왼쪽", 0x25, 0x4B, True)
+_add_key("→ 오른쪽", 0x27, 0x4D, True)
+_add_key("Space", 0x20, 0x39)
+_add_key("Enter", 0x0D, 0x1C)
+_add_key("Esc", 0x1B, 0x01)
+_add_key("Tab", 0x09, 0x0F)
+_add_key("Shift", 0x10, 0x2A)
+_add_key("Ctrl", 0x11, 0x1D)
+_add_key("Alt", 0x12, 0x38)
+_add_key("Backspace", 0x08, 0x0E)
+_add_key(", (쉼표)", 0xBC, 0x33)
+_add_key(". (마침표)", 0xBE, 0x34)
+_add_key("Home", 0x24, 0x47, True)
+_add_key("End", 0x23, 0x4F, True)
+_add_key("PgUp", 0x21, 0x49, True)
+_add_key("PgDn", 0x22, 0x51, True)
+_add_key("Insert", 0x2D, 0x52, True)
+_add_key("Delete", 0x2E, 0x53, True)
+for _i, _ch in enumerate("1234567890"):
+    _add_key(f"윗줄 {_ch}", 0x30 + int(_ch), 0x02 + _i)
+for _row, _start in (("QWERTYUIOP", 0x10), ("ASDFGHJKL", 0x1E), ("ZXCVBNM", 0x2C)):
+    for _i, _ch in enumerate(_row):
+        _add_key(_ch, ord(_ch), _start + _i)
+
 KEY_NAMES = list(KEY_MAP.keys())
 
-TAP, HOLD, RELEASE = "누르기", "누른 채 유지", "떼기"
-ACTIONS = [TAP, HOLD, RELEASE]
+TAP, HOLD, RELEASE, HOLDFOR = "누르기", "누른 채 유지", "떼기", "시간만큼 누름"
+ACTIONS = [TAP, HOLD, RELEASE, HOLDFOR]
 
 F_KEYS = {f"F{i}": getattr(Key, f"f{i}") for i in range(1, 13)}
 NONE_LABEL = "사용 안 함"
@@ -95,6 +146,8 @@ SCAN = {
     0x6E: (0x53, False), 0x6B: (0x4E, False), 0x6D: (0x4A, False),
     0x6A: (0x37, False), 0x6F: (0x35, True),
 }
+
+SCAN.update(EXTRA_SCAN)
 
 _ULONG_PTR = ctypes.POINTER(ctypes.c_ulong)
 
@@ -176,9 +229,11 @@ class MacroPanel(ttk.Frame):
         self.hold_var = tk.StringVar(value="30")
         self.bulk_var = tk.StringVar(value="100")
         self.release_var = tk.BooleanVar(value=True)
+        self.prep_var = tk.BooleanVar(value=False)
 
         if options:
             self.release_var.set(bool(options.get("release_end", True)))
+            self.prep_var.set(bool(options.get("prep", False)))
             self.loop_var.set(str(options.get("loop", "1")))
             self.start_delay_var.set(str(options.get("start_delay", "500")))
             self.hold_var.set(str(options.get("hold", "30")))
@@ -200,8 +255,10 @@ class MacroPanel(ttk.Frame):
             "hold": self.hold_var.get(),
             "bulk": self.bulk_var.get(),
             "release_end": bool(self.release_var.get()),
+            "prep": bool(self.prep_var.get()),
             "steps": [[st["key"].get(), st["action"].get(),
-                       st["count"].get(), st["delay"].get()] for st in self.steps],
+                       st["count"].get(), st["delay"].get(), st["every"].get()]
+                      for st in self.steps],
         }
 
     def _build(self):
@@ -223,10 +280,13 @@ class MacroPanel(ttk.Frame):
         ttk.Checkbutton(top, text="한 바퀴 끝나면 눌린 키 떼기",
                         variable=self.release_var).grid(row=2, column=0, columnspan=4,
                                                         sticky="w", **pad)
+        ttk.Checkbutton(top, text="시작 전 정리 (넘락 켜기 + 이 매크로의 키 먼저 떼기)",
+                        variable=self.prep_var).grid(row=3, column=0, columnspan=4,
+                                                     sticky="w", **pad)
 
         holder = ttk.Frame(self)
         holder.pack(fill="x", padx=4, pady=4)
-        self.canvas = tk.Canvas(holder, height=200, width=500, highlightthickness=0)
+        self.canvas = tk.Canvas(holder, height=200, width=660, highlightthickness=0)
         scroll = ttk.Scrollbar(holder, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=scroll.set)
         self.canvas.pack(side="left", fill="x", expand=True)
@@ -251,12 +311,13 @@ class MacroPanel(ttk.Frame):
         self.canvas.yview_scroll(int(-event.delta / 120), "units")
 
     # ---- 단계 편집 ----
-    def add_step(self, key="Num 1", action=TAP, count="1", delay="100"):
+    def add_step(self, key="Num 1", action=TAP, count="1", delay="100", every="1"):
         self.steps.append({
             "key": tk.StringVar(value=key),
             "action": tk.StringVar(value=action),
             "count": tk.StringVar(value=count),
             "delay": tk.StringVar(value=delay),
+            "every": tk.StringVar(value=every),
         })
         self._render()
         self.after(50, lambda: self.canvas.yview_moveto(1.0))
@@ -288,7 +349,7 @@ class MacroPanel(ttk.Frame):
         for w in self.inner.winfo_children():
             w.destroy()
 
-        heads = ["순서", "키", "동작", "연속 횟수", "다음까지 대기(ms)"]
+        heads = ["순서", "키", "동작", "연속 횟수", "대기/누름(ms)", "주기(바퀴)"]
         for c, t in enumerate(heads):
             ttk.Label(self.inner, text=t).grid(row=0, column=c, padx=4, pady=2)
 
@@ -312,12 +373,13 @@ class MacroPanel(ttk.Frame):
             sync()
 
             ttk.Entry(self.inner, textvariable=st["delay"], width=9).grid(row=r, column=4, padx=4)
+            ttk.Entry(self.inner, textvariable=st["every"], width=6).grid(row=r, column=5, padx=4)
             ttk.Button(self.inner, text="▲", width=3,
-                       command=lambda i=idx: self._move(i, -1)).grid(row=r, column=5)
+                       command=lambda i=idx: self._move(i, -1)).grid(row=r, column=6)
             ttk.Button(self.inner, text="▼", width=3,
-                       command=lambda i=idx: self._move(i, 1)).grid(row=r, column=6)
+                       command=lambda i=idx: self._move(i, 1)).grid(row=r, column=7)
             ttk.Button(self.inner, text="✕", width=3,
-                       command=lambda i=idx: self._remove(i)).grid(row=r, column=7, padx=(0, 4))
+                       command=lambda i=idx: self._remove(i)).grid(row=r, column=8, padx=(0, 4))
 
     # ---- 실행용 데이터 수집 ----
     def collect(self):
@@ -331,11 +393,13 @@ class MacroPanel(ttk.Frame):
             action = st["action"].get()
             count = read_int(st["count"], f"{i}번 연속 횟수", 1) if action == TAP else 1
             delay = read_int(st["delay"], f"{i}번 대기시간")
-            steps.append((vk, action, count, delay))
+            every = read_int(st["every"], f"{i}번 실행 주기", 1)
+            steps.append((vk, action, count, delay, every))
 
         if not steps:
             raise ValueError("단계를 하나 이상 추가하세요.")
-        return steps, hold, loops, start_delay, bool(self.release_var.get())
+        return (steps, hold, loops, start_delay,
+                bool(self.release_var.get()), bool(self.prep_var.get()))
 
 
 # =====================================================================
@@ -363,15 +427,14 @@ class MacroApp:
 
         # 저장된 설정이 있으면 불러오고, 없으면 예시 매크로 2개로 시작
         if not self.load_settings():
-            self.add_panel(hotkey="F5", steps=[
+            self.add_panel(hotkey="F5", options={"prep": True}, steps=[
                 ("Num 5", HOLD, "1", "50"),
                 ("Num 6", HOLD, "1", "50"),
                 ("Num 7", HOLD, "1", "50"),
                 ("Num 8", HOLD, "1", "50"),
                 ("Num Lock", TAP, "1", "100"),
             ])
-            self.add_panel(hotkey="F6", steps=[
-                ("Num Lock", TAP, "1", "100"),
+            self.add_panel(hotkey="F6", options={"prep": True}, steps=[
                 ("Num 4", HOLD, "1", "50"),
                 ("Num Lock", TAP, "1", "100"),
             ])
@@ -530,7 +593,7 @@ class MacroApp:
 
             for m in data.get("macros", []):
                 steps = [tuple(s) for s in m.get("steps", [])
-                         if len(s) == 4 and s[0] in KEY_MAP and s[1] in ACTIONS]
+                         if len(s) in (4, 5) and s[0] in KEY_MAP and s[1] in ACTIONS]
                 hk = m.get("hotkey")
                 self.add_panel(hotkey=hk if hk in F_KEYS else None, steps=steps,
                                name=m.get("name"), options=m)
@@ -638,20 +701,28 @@ class MacroApp:
         elif not (self._scan_mode and send_scan(vk, True)):
             self.controller.release(KeyCode.from_vk(vk))
 
+    def _force_up(self, vk):
+        """게임에 '눌린 채'로 남아 있을 수 있는 키를 확실히 뗍니다. (스캔코드 + 가상키 둘 다)"""
+        try:
+            self.controller.release(KeyCode.from_vk(vk))
+        except Exception:
+            pass
+        send_scan(vk, True)
+
     def release_all(self):
         """넘락으로 눌려 있는 상태를 포함해, 넘패드 키를 전부 떼는 신호를 보냅니다."""
-        for vk in KEY_MAP.values():
-            if vk == VK_NUMLOCK:
-                continue
-            try:
-                self.controller.release(KeyCode.from_vk(vk))
-            except Exception:
-                pass
-            send_scan(vk, True)
+        vks = {vk for name, vk in KEY_MAP.items() if name.startswith("Num ")}
+        for panel in self.panels:
+            for st in panel.steps:
+                vks.add(KEY_MAP.get(st["key"].get(), 0))
+        vks.discard(VK_NUMLOCK)
+        vks.discard(0)
+        for vk in vks:
+            self._force_up(vk)
         self.saved_var.set("✔ 모두 뗌")
         self.root.after(2000, lambda: self.saved_var.set(""))
 
-    def _run(self, run, steps, hold_ms, loops, start_delay_ms, release_end=True):
+    def _run(self, run, steps, hold_ms, loops, start_delay_ms, release_end=True, prep=False):
         stop = run["event"]
         wait = stop.wait
         held = set()   # 지금 눌려 있는 키
@@ -661,10 +732,24 @@ class MacroApp:
                 return
 
             rounds = 0
+            used = {st[0] for st in steps if st[0] != VK_NUMLOCK}
             while not stop.is_set():
-                for vk, action, count, delay_ms in steps:
+                if prep:
+                    # 이전 실행이 넘락을 꺼둔 채 끝났을 수 있으므로 먼저 켜고,
+                    # 게임에 남아 있는 '눌린 키' 상태를 풀어준 뒤 시작
+                    if not numlock_is_on():
+                        toggle_numlock()
+                        wait(0.15)
+                    for v in used:
+                        self._force_up(v)
+                    if wait(0.1):
+                        break
+
+                for vk, action, count, delay_ms, every in steps:
                     if stop.is_set():
                         break
+                    if every > 1 and rounds % every != 0:
+                        continue            # 이번 바퀴에는 건너뜀
 
                     if action == TAP:
                         for _ in range(count):
@@ -682,6 +767,11 @@ class MacroApp:
                             held.add(vk)
                         wait(delay_ms / 1000)
 
+                    elif action == HOLDFOR:
+                        self._key_down(vk)
+                        wait(delay_ms / 1000)       # 이 시간 동안 누르고 있다가
+                        self._key_up(vk)            # 떼고 바로 다음 단계로
+
                     else:  # RELEASE
                         if vk in held:
                             self._key_up(vk)
@@ -696,6 +786,8 @@ class MacroApp:
 
                 rounds += 1
                 if loops and rounds >= loops:
+                    break
+                if wait(0.005):
                     break
         finally:
             if release_end:             # 정지/오류 시에도 키가 눌린 채 남지 않게
