@@ -88,6 +88,12 @@ _k(0xA5, "오른쪽 Alt", 0x38, True)
 
 VK_NUMLOCK = 0x90
 NUMPAD_VKS = set(range(0x60, 0x70))
+NUMPAD_CHOICES = [
+    (0x60, "키패드 0"), (0x61, "키패드 1"), (0x62, "키패드 2"), (0x63, "키패드 3"),
+    (0x64, "키패드 4"), (0x65, "키패드 5"), (0x66, "키패드 6"), (0x67, "키패드 7"),
+    (0x68, "키패드 8"), (0x69, "키패드 9"), (0x6F, "키패드 /"), (0x6A, "키패드 *"),
+    (0x6D, "키패드 -"), (0x6B, "키패드 +"), (0x6E, "키패드 ."),
+]
 CTRL_VKS = {0x11, 0xA2, 0xA3}
 SHIFT_VKS = {0x10, 0xA0, 0xA1}
 ALT_VKS = {0x12, 0xA4, 0xA5}
@@ -334,11 +340,11 @@ def grab(bbox):
 
 
 def _pixel_matches_bar(r, g, b, kind):
-    # 빨간 체력바 / 파란 마력바 판별 (위 초록색 숫자 글씨와 검정 고갈 구간 제외)
+    # 빨간 체력바 / 파란 마력바 판별 (어두운 그라데이션과 초록 숫자 글씨 겹침 완화)
     if kind == "hp":
-        return r >= 110 and r > g * 1.55 and r > b * 1.65
+        return r >= 75 and r > g * 1.25 and r > b * 1.25
     if kind == "mp":
-        return b >= 95 and b > r * 1.35 and (b - r) >= 25
+        return b >= 70 and b > r * 1.15 and (b - r) >= 15
     return False
 
 
@@ -356,7 +362,7 @@ def bar_ratio_by_color(img, kind, invert=False):
             if _pixel_matches_bar(r, g, b, kind):
                 matched += 1
         # 세로줄에 글씨가 겹쳐도 게이지 색이 일정 비율 이상이면 채움으로 간주
-        if matched * 4 >= h:
+        if matched * 5 >= h:
             active_cols += 1
     ratio = active_cols / w
     return (1.0 - ratio) if invert else ratio
@@ -1238,7 +1244,7 @@ class App:
 
     def _build_right(self, parent):
         c = self.cfg
-        outer, body = self.card(parent, "체력·마력·시력", "Ctrl+키패드 지정 가능")
+        outer, body = self.card(parent, "체력·마력·시력", "Ctrl+패드 버튼 지원")
         outer.pack(fill="x")
         r = tk.Frame(body, bg=PANEL)
         r.pack(fill="x", pady=(0, 6))
@@ -1282,8 +1288,23 @@ class App:
             inv_var.trace_add("write", lambda *_, rule=r, v=inv_var: rule.__setitem__("invert", bool(v.get())))
             tk.Checkbutton(l2, text="반전", variable=inv_var, bg=PANEL, fg=DIM, selectcolor=CARD,
                            activebackground=PANEL, font=FONT_S).pack(side="left")
-        self.chip(l2, lambda: r["key"], self.setter_for(r, "key"), mods=True, style="dark",
-                  clearable=True).pack(side="right")
+
+        chip = self.chip(l2, lambda: r["key"], self.setter_for(r, "key"), mods=True, style="dark",
+                         clearable=True)
+        chip.pack(side="right")
+
+        def open_ctrl_numpad():
+            menu = tk.Menu(self.root, tearoff=0, bg=PANEL, fg=FG, activebackground=BLUE,
+                           activeforeground="#04142b", font=FONT_S)
+            for vk, label in NUMPAD_CHOICES:
+                def pick(v=vk):
+                    r["key"] = _bind(v, [0xA2])
+                    chip.refresh()
+                menu.add_command(label=f"Ctrl + {label}", command=pick)
+            menu.tk_popup(ctrl_btn.winfo_rootx(), ctrl_btn.winfo_rooty() + ctrl_btn.winfo_height())
+
+        ctrl_btn = self.button(l2, "Ctrl+패드", open_ctrl_numpad, bg=CARD, fg=FG)
+        ctrl_btn.pack(side="right", padx=(0, 4))
 
         l3 = tk.Frame(inner, bg=PANEL)
         l3.pack(fill="x")
