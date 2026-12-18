@@ -208,19 +208,17 @@ def send_binding(b, hold=0.04):
         nm = normalize_mod(m)
         if nm not in mods:
             mods.append(nm)
-    for m in mods:
-        key_event(m, False)
-    if mods:
-        time.sleep(0.03)
-    key_event(b["vk"], False)
-    time.sleep(hold)
-    key_event(b["vk"], True)
-    for m in reversed(mods):
-        key_event(m, True)
-
-
-def send_shift_z(hold=0.03):
-    send_binding({"vk": ord("Z"), "mods": [0xA0]}, hold=hold)
+    try:
+        for m in mods:
+            key_event(m, False)
+        if mods:
+            time.sleep(0.03)
+        key_event(b["vk"], False)
+        time.sleep(hold)
+        key_event(b["vk"], True)
+    finally:
+        for m in reversed(mods):
+            force_up(m)
 
 
 def numlock_is_on():
@@ -398,8 +396,8 @@ def _rule(thr, interval):
             "thr": thr, "interval": interval, "invert": False}
 
 
-def _skill(label, key_vk, shift_z=False):
-    return {"label": label, "key": _bind(key_vk) if key_vk else None, "shift_z": shift_z}
+def _skill(label, key_vk):
+    return {"label": label, "key": _bind(key_vk) if key_vk else None}
 
 
 DEFAULT = {
@@ -419,19 +417,18 @@ DEFAULT = {
     "companion": {
         "on": True,
         "hold_ms": 40,
-        "trigger": _bind(0x2E),
+        "trigger": _bind(0x2E),  # Delete
         "skills": {
-            "paryeok": _skill("파력무참", ord("I"), True),
-            "gwihon": _skill("귀혼추혼소", ord("X"), True),
-            "summon": _skill("동행자 소환", 0x78, False),
-            "power": _skill("공력증강", ord("2"), False),
-            "baekho": _skill("백호의희원첨", ord("D"), True),
-            "aoe": _skill("전체마법", 0x77, False),
+            "paryeok": _skill("파력무참", ord("I")),
+            "gwihon": _skill("귀혼추혼소", ord("X")),
+            "summon": _skill("동행자 소환", 0x78),  # F9
+            "power": _skill("공력증강", ord("2")),
+            "baekho": _skill("백호의희원첨", ord("D")),
+            "aoe": _skill("전체마법", 0x77),        # F8
         },
         "delays": {
             "after_paryeok": 300,
             "after_gwihon": 300,
-            "after_shift_z": 100,
             "after_summon": 100,
             "after_power": 300,
             "after_baekho": 100,
@@ -548,7 +545,7 @@ class KeyChip(tk.Frame):
             self.btn.config(text=self.empty, bg=CARD, fg=DIM, activebackground=CARD)
 
     def start(self):
-        self.btn.config(text="Ctrl+키 누르세요…", bg=YELLOW, fg="#2b1d00", activebackground=YELLOW)
+        self.btn.config(text="키를 누르세요…", bg=YELLOW, fg="#2b1d00", activebackground=YELLOW)
         self.app.begin_capture(self._done, self.refresh, self.mods, self.numpad_only)
 
     def _done(self, b):
@@ -811,18 +808,20 @@ class App:
             self.log("동행자 소환: 게임 창이 맨 앞일 때만 실행됩니다.")
             return
         comp = self.cfg["companion"]
-        hold = max(0.01, float(comp["hold_ms"]) / 1000)
+        hold = max(0.02, float(comp["hold_ms"]) / 1000)
         d = comp["delays"]
         sk = comp["skills"]
+
+        time.sleep(0.05)
+        for m in (0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5):
+            force_up(m)
 
         def run_skill(key_name_id, after_ms):
             item = sk[key_name_id]
             if item["key"]:
+                self.log(f"[소환] {item['label']} -> {fmt_binding(item['key'])}")
                 send_binding(item["key"], hold=hold)
-            if item["shift_z"]:
-                time.sleep(max(0.01, float(d["after_shift_z"]) / 1000))
-                send_shift_z(hold=hold)
-            time.sleep(max(0.01, float(after_ms) / 1000))
+            time.sleep(max(0.02, float(after_ms) / 1000))
 
         run_skill("paryeok", d["after_paryeok"])
         run_skill("gwihon", d["after_gwihon"])
@@ -830,6 +829,7 @@ class App:
         run_skill("power", d["after_power"])
         run_skill("baekho", d["after_baekho"])
         if sk["aoe"]["key"]:
+            self.log(f"[소환] {sk['aoe']['label']} -> {fmt_binding(sk['aoe']['key'])}")
             send_binding(sk["aoe"]["key"], hold=hold)
         self.log("동행자 소환 + 전체마법 완료")
 
@@ -1232,18 +1232,9 @@ class App:
                      font=FONT_S).pack(side="left", padx=(0, 4))
             self.chip(row, lambda it=item: it["key"], lambda v, it=item: it.__setitem__("key", v),
                       mods=True, style="dark", clearable=True).pack(side="left")
-            sz_var = tk.BooleanVar(value=bool(item["shift_z"]))
-            sz_var.trace_add("write", lambda *_, it=item, v=sz_var: it.__setitem__("shift_z", bool(v.get())))
-            tk.Checkbutton(row, text="+Z", variable=sz_var, bg=PANEL, fg=DIM, selectcolor=CARD,
-                           activebackground=PANEL, font=FONT_S).pack(side="left", padx=2)
             if d_key:
-                tk.Label(row, text=d_label, bg=PANEL, fg=DIM, font=FONT_S).pack(side="left", padx=(4, 2))
+                tk.Label(row, text=d_label, bg=PANEL, fg=DIM, font=FONT_S).pack(side="left", padx=(6, 2))
                 self.entry(row, delays, d_key, int, 4).pack(side="left")
-
-        drow = tk.Frame(body, bg=PANEL)
-        drow.pack(fill="x", pady=(4, 0))
-        tk.Label(drow, text="Shift+Z 후(ms)", bg=PANEL, fg=DIM, font=FONT_S).pack(side="left")
-        self.entry(drow, delays, "after_shift_z", int, 5).pack(side="left", padx=4)
 
     def _build_right(self, parent):
         c = self.cfg
@@ -1310,3 +1301,63 @@ class App:
     def show_meters(self, texts):
         for kind, (meter, status) in self.meter.items():
             if not self.mon_on:
+                meter.config(text="")
+                status.config(text="감시 꺼짐", fg=DIM)
+            elif kind in texts:
+                meter.config(text=texts[kind])
+                status.config(text="감시 중", fg=GREEN)
+            else:
+                meter.config(text="")
+                status.config(text="감시 안 함", fg=DIM)
+
+    def pick_region(self, kind, is_bar, refresh_ok):
+        if ImageGrab is None:
+            self.log("Pillow가 없습니다.")
+            return
+        hint = "빨간/파란 게이지 막대만 드래그하세요" if is_bar else "어두워지는 영역을 드래그하세요"
+        self.root.withdraw()
+
+        def done(box):
+            def finish():
+                self.root.deiconify()
+                if box is None:
+                    return
+                r = self.cfg["rules"][kind]
+                try:
+                    img = grab(box)
+                    r["region"] = list(box)
+                    if is_bar:
+                        pct = bar_ratio_by_color(img, kind, invert=bool(r.get("invert", False))) * 100
+                        self.log(f"{kind} 막대 지정: {tuple(box)} (현재 {pct:.0f}%)")
+                    else:
+                        d, t = dark_stats(img)
+                        self.log(f"그림 칸 지정: {tuple(box)} (검정 {d * 100 / t:.0f}%)")
+                except Exception as e:
+                    self.log(f"영역 지정 실패: {e}")
+                refresh_ok()
+            self.root.after(300, finish)
+
+        RegionPicker(self.root, done, hint)
+
+
+def enable_dpi_awareness():
+    if not IS_WIN:
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def main():
+    enable_dpi_awareness()
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
