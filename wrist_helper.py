@@ -1,10 +1,3 @@
-"""
-손목 보호 도우미 (Windows 단독 실행)
-
-설치:  pip install pynput pillow
-실행:  python wrist_helper.py
-"""
-
 import copy
 import ctypes
 import datetime
@@ -220,7 +213,7 @@ def send_binding(b, hold=0.04):
             for m in mods:
                 key_event(m, False)
             if mods:
-                time.sleep(0.03)
+                time.sleep(0.025)
             key_event(b["vk"], False)
             time.sleep(hold)
             key_event(b["vk"], True)
@@ -324,9 +317,9 @@ def refocus_game(title):
         shell = u.GetShellWindow()
         if shell:
             u.SwitchToThisWindow(shell, True)
-            time.sleep(0.2)
+            time.sleep(0.15)
         u.SwitchToThisWindow(hwnd, True)
-        time.sleep(0.25)
+        time.sleep(0.2)
         return True
     except Exception:
         return False
@@ -341,35 +334,29 @@ def grab(bbox):
         return ImageGrab.grab(bbox=tuple(bbox)).convert("RGB")
 
 
-def _pixel_matches_bar(r, g, b, kind):
-    if kind == "hp":
-        return r >= 65 and r >= g * 1.05 and (r - b) >= 18
-    if kind == "mp":
-        mx = max(r, g, b)
-        return mx >= 55 and b >= r * 0.92 and (b >= 65 or (b - r) >= 8)
-    return False
+def _is_black_pixel(r, g, b, thr=42):
+    return max(r, g, b) <= thr
 
 
 def bar_ratio_by_color(img, kind, invert=False):
-    """왼쪽->오른쪽 고갈형 게이지 비율(0~1). 하단 밴드 위주 판정."""
+    """
+    100% 기준 막대 영역에서 검정 소진 구간을 제외한 잔량 비율(0~1).
+    초록 숫자 외곽선 간섭을 줄이기 위해 상/하단 얇은 띠 2줄을 샘플링한다.
+    """
     w, h = img.size
     if w <= 0 or h <= 0:
         return 0.0
     px = img.load()
-    y_start = int(h * 0.55) if h >= 8 else 0
-    y_end = max(y_start + 1, int(h * 0.92))
-    band_h = y_end - y_start
-
-    active_cols = 0
-    for x in range(w):
-        matched_band = 0
-        for y in range(y_start, y_end):
+    rows = [max(0, int(h * 0.16)), min(h - 1, int(h * 0.84))] if h >= 6 else [h // 2]
+    ratios = []
+    for y in rows:
+        non_black = 0
+        for x in range(w):
             r, g, b = px[x, y][:3]
-            if _pixel_matches_bar(r, g, b, kind):
-                matched_band += 1
-        if matched_band * 3 >= band_h:
-            active_cols += 1
-    ratio = active_cols / w
+            if not _is_black_pixel(r, g, b, thr=42):
+                non_black += 1
+        ratios.append(non_black / w)
+    ratio = sum(ratios) / len(ratios)
     return (1.0 - ratio) if invert else ratio
 
 
@@ -781,6 +768,11 @@ class App:
         elif self._match(c["all_off"], vk):
             self.ui(self.all_off)
 
+    def _ensure_numlock(self, step):
+        if not numlock_is_on():
+            numlock_tap()
+            time.sleep(step)
+
     def act_lock(self):
         keys = list(self.cfg["lock_keys"])
         if not keys:
@@ -790,13 +782,8 @@ class App:
         refocused = refocus_game(self.cfg["game_title"]) if self.cfg["refocus"] else False
         if refocused:
             time.sleep(step)
-        if not numlock_is_on():
-            numlock_tap()
-            time.sleep(step)
         with SEND_LOCK:
-            for vk in keys:
-                force_up(vk)
-            time.sleep(step)
+            self._ensure_numlock(step)
             for vk in keys:
                 key_event(vk, False)
                 time.sleep(step)
@@ -805,7 +792,7 @@ class App:
             for vk in keys:
                 key_event(vk, True)
                 time.sleep(step)
-            numlock_tap()
+            self._ensure_numlock(step)
         self.locked = True
         self.log("넘락을 걸었습니다.")
 
@@ -815,10 +802,8 @@ class App:
         if self.cfg["refocus"]:
             refocus_game(self.cfg["game_title"])
             time.sleep(step)
-        if not numlock_is_on():
-            numlock_tap()
-            time.sleep(step)
         with SEND_LOCK:
+            self._ensure_numlock(step)
             for vk in keys:
                 force_up(vk)
                 time.sleep(0.02)
@@ -833,11 +818,6 @@ class App:
         hold = max(0.02, _safe_float(comp["hold_ms"], 40) / 1000)
         d = comp["delays"]
         sk = comp["skills"]
-
-        time.sleep(0.05)
-        with SEND_LOCK:
-            for m in (0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5):
-                force_up(m)
 
         def run_skill(key_name_id, after_ms):
             item = sk[key_name_id]
@@ -983,7 +963,7 @@ class App:
                     self.ui(self.show_meters, texts)
             except Exception as e:
                 self.log(f"[감시] 루프 오류: {e}")
-            time.sleep(0.1)
+            time.sleep(0.12)
         self.ui(self.show_meters, {})
 
     def card(self, parent, title, hint=""):
@@ -1373,7 +1353,7 @@ class App:
         if ImageGrab is None:
             self.log("Pillow가 없습니다.")
             return
-        hint = "빨간/파란 게이지 막대만 드래그하세요" if is_bar else "어두워지는 영역을 드래그하세요"
+        hint = "100% 기준 막대 끝까지 드래그하세요" if is_bar else "어두워지는 영역을 드래그하세요"
         self.root.withdraw()
 
         def done(box):
