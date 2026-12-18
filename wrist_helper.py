@@ -638,8 +638,7 @@ class App:
         try:
             with self.log_lock:
                 with open(os.path.join(app_dir(), "helper.log"), "a", encoding="utf-8") as f:
-                    f.write(line + "
-")
+                    f.write(line + "\n")
         except Exception:
             pass
         self.ui(self._append_log, line)
@@ -649,8 +648,7 @@ class App:
             return
         t = self.log_text
         t.config(state="normal")
-        t.insert("end", line + "
-")
+        t.insert("end", line + "\n")
         if int(t.index("end-1c").split(".")[0]) > 300:
             t.delete("1.0", "50.0")
         t.see("end")
