@@ -79,7 +79,7 @@ _k(0x2D, "Insert", 0x52, True)
 _k(0x2E, "Delete", 0x53, True)
 for _i, _sc in enumerate([0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x57, 0x58]):
     _k(0x70 + _i, f"F{_i + 1}", _sc)
-_k(0xA0, "왼쪽 Shift", 0x2A)
+_k(0xA0, "Shift", 0x2A)
 _k(0xA1, "오른쪽 Shift", 0x36)
 _k(0xA2, "Ctrl", 0x1D)
 _k(0xA3, "오른쪽 Ctrl", 0x1D, True)
@@ -88,18 +88,36 @@ _k(0xA5, "오른쪽 Alt", 0x38, True)
 
 VK_NUMLOCK = 0x90
 NUMPAD_VKS = set(range(0x60, 0x70))
-GENERIC_MODS = {0x10, 0x11, 0x12}
-MOD_VKS = {0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C} | GENERIC_MODS
+CTRL_VKS = {0x11, 0xA2, 0xA3}
+SHIFT_VKS = {0x10, 0xA0, 0xA1}
+ALT_VKS = {0x12, 0xA4, 0xA5}
+MOD_VKS = CTRL_VKS | SHIFT_VKS | ALT_VKS | {0x5B, 0x5C}
+
+
+def normalize_mod(vk):
+    if vk in CTRL_VKS:
+        return 0xA3 if vk == 0xA3 else 0xA2
+    if vk in SHIFT_VKS:
+        return 0xA1 if vk == 0xA1 else 0xA0
+    if vk in ALT_VKS:
+        return 0xA5 if vk == 0xA5 else 0xA4
+    return vk
 
 
 def key_name(vk):
+    vk = normalize_mod(vk)
     return KEYS.get(vk, {}).get("name") or f"VK{vk:02X}"
 
 
 def fmt_binding(b):
     if not b:
         return ""
-    return " + ".join([key_name(m) for m in b.get("mods", [])] + [key_name(b["vk"])])
+    mods = []
+    for m in b.get("mods", []):
+        nm = normalize_mod(m)
+        if nm not in mods:
+            mods.append(nm)
+    return " + ".join([key_name(m) for m in mods] + [key_name(b["vk"])])
 
 
 def key_to_vk(key):
@@ -111,7 +129,6 @@ def key_to_vk(key):
 
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
-KEYEVENTF_UNICODE = 0x0004
 KEYEVENTF_SCANCODE = 0x0008
 _ULONG_PTR = ctypes.POINTER(ctypes.c_ulong)
 
@@ -151,6 +168,7 @@ def _send(vk, scan, flags):
 def key_event(vk, up):
     if not IS_WIN:
         return False
+    vk = normalize_mod(vk)
     try:
         if vk == VK_NUMLOCK:
             flags = KEYEVENTF_EXTENDEDKEY | (KEYEVENTF_KEYUP if up else 0)
@@ -163,7 +181,11 @@ def key_event(vk, up):
                 flags |= KEYEVENTF_EXTENDEDKEY
             if up:
                 flags |= KEYEVENTF_KEYUP
-            return _send(0, info["scan"], flags)
+            ok = _send(0, info["scan"], flags)
+            # Ctrl+키패드 조합에서 스캔코드만 무시되는 게임 대비 VK 보조 전송
+            if vk in NUMPAD_VKS:
+                _send(vk, 0, KEYEVENTF_KEYUP if up else 0)
+            return ok
         return _send(vk, 0, KEYEVENTF_KEYUP if up else 0)
     except Exception:
         return False
@@ -178,14 +200,18 @@ def force_up(vk):
             pass
 
 
-def send_binding(b, hold=0.03):
+def send_binding(b, hold=0.04):
     if not b:
         return
-    mods = [m for m in b.get("mods", []) if m not in GENERIC_MODS]
+    mods = []
+    for m in b.get("mods", []):
+        nm = normalize_mod(m)
+        if nm not in mods:
+            mods.append(nm)
     for m in mods:
         key_event(m, False)
     if mods:
-        time.sleep(0.02)
+        time.sleep(0.03)
     key_event(b["vk"], False)
     time.sleep(hold)
     key_event(b["vk"], True)
@@ -309,45 +335,36 @@ def grab(bbox):
         return ImageGrab.grab(bbox=tuple(bbox)).convert("RGB")
 
 
-def dominant_color(img):
-    w, h = img.size
-    colors = img.getcolors(maxcolors=w * h + 1) or []
-    if not colors:
-        return (0, 0, 0)
-    bins = {}
-    for cnt, (r, g, b) in colors:
-        k = (r // 16, g // 16, b // 16)
-        a = bins.setdefault(k, [0, 0, 0, 0])
-        a[0] += cnt
-        a[1] += r * cnt
-        a[2] += g * cnt
-        a[3] += b * cnt
-    best = max(bins.values(), key=lambda a: a[0])
-    n = best[0]
-    return (best[1] // n, best[2] // n, best[3] // n)
+def _pixel_matches_bar(r, g, b, kind):
+    # 빨간 체력바 / 파란 마력바 판별 (위 초록색 숫자 글씨와 검정 고갈 구간 제외)
+    if kind == "hp":
+        return r >= 110 and r > g * 1.55 and r > b * 1.65
+    if kind == "mp":
+        return b >= 95 and b > r * 1.35 and (b - r) >= 25
+    return False
 
 
-def bar_ratio(img, ref, tol=75, invert=False):
-    """왼쪽->오른쪽 감소형 막대 기준 채움 비율(0~1). invert=True면 값 반전."""
+def bar_ratio_by_color(img, kind, invert=False):
+    """왼쪽->오른쪽 고갈형 게이지 비율(0~1). 검정으로 줄어들수록 감소."""
     w, h = img.size
     if w <= 0 or h <= 0:
         return 0.0
     px = img.load()
-    t2 = tol * tol
-    filled = 0
+    active_cols = 0
     for x in range(w):
-        match = 0
+        matched = 0
         for y in range(h):
             r, g, b = px[x, y][:3]
-            if (r - ref[0]) ** 2 + (g - ref[1]) ** 2 + (b - ref[2]) ** 2 <= t2:
-                match += 1
-        if match * 2 >= h:
-            filled += 1
-    ratio = filled / w
+            if _pixel_matches_bar(r, g, b, kind):
+                matched += 1
+        # 세로줄에 글씨가 겹쳐도 게이지 색이 일정 비율 이상이면 채움으로 간주
+        if matched * 4 >= h:
+            active_cols += 1
+    ratio = active_cols / w
     return (1.0 - ratio) if invert else ratio
 
 
-def dark_stats(img, cols=16, rows=7, thr=30):
+def dark_stats(img, cols=16, rows=7, thr=50):
     w, h = img.size
     px = img.load()
     dark = 0
@@ -368,7 +385,12 @@ def app_dir():
 
 
 def _bind(vk, mods=None):
-    return {"vk": vk, "mods": list(mods or [])}
+    norm_mods = []
+    for m in (mods or []):
+        nm = normalize_mod(m)
+        if nm not in norm_mods:
+            norm_mods.append(nm)
+    return {"vk": vk, "mods": norm_mods}
 
 
 def _rule(thr, interval):
@@ -397,14 +419,14 @@ DEFAULT = {
     "companion": {
         "on": True,
         "hold_ms": 40,
-        "trigger": _bind(0x2E),  # Delete
+        "trigger": _bind(0x2E),
         "skills": {
             "paryeok": _skill("파력무참", ord("I"), True),
             "gwihon": _skill("귀혼추혼소", ord("X"), True),
-            "summon": _skill("동행자 소환", 0x78, False),  # F9
+            "summon": _skill("동행자 소환", 0x78, False),
             "power": _skill("공력증강", ord("2"), False),
             "baekho": _skill("백호의희원첨", ord("D"), True),
-            "aoe": _skill("전체마법", 0x77, False),        # F8
+            "aoe": _skill("전체마법", 0x77, False),
         },
         "delays": {
             "after_paryeok": 300,
@@ -526,7 +548,7 @@ class KeyChip(tk.Frame):
             self.btn.config(text=self.empty, bg=CARD, fg=DIM, activebackground=CARD)
 
     def start(self):
-        self.btn.config(text="키를 누르세요…", bg=YELLOW, fg="#2b1d00", activebackground=YELLOW)
+        self.btn.config(text="Ctrl+키 누르세요…", bg=YELLOW, fg="#2b1d00", activebackground=YELLOW)
         self.app.begin_capture(self._done, self.refresh, self.mods, self.numpad_only)
 
     def _done(self, b):
@@ -675,6 +697,15 @@ class App:
         self.capture_req = {"done": done, "cancel": cancel, "mods": mods,
                             "numpad_only": numpad_only}
 
+    def _active_mods(self):
+        mods = []
+        for vk in self.pressed:
+            if vk in MOD_VKS:
+                nm = normalize_mod(vk)
+                if nm not in mods:
+                    mods.append(nm)
+        return sorted(mods)
+
     def _on_press(self, key):
         vk = key_to_vk(key)
         if vk is None:
@@ -695,7 +726,7 @@ class App:
             if cap["numpad_only"] and vk not in NUMPAD_VKS:
                 self.log("넘패드 키를 눌러 주세요.")
                 return
-            mods = sorted(v for v in self.pressed if v in MOD_VKS and v not in GENERIC_MODS) if cap["mods"] else []
+            mods = self._active_mods() if cap["mods"] else []
             self.capture_req = None
             self.ui(cap["done"], {"vk": vk, "mods": mods})
             return
@@ -708,7 +739,11 @@ class App:
             self.pressed.discard(vk)
 
     def _match(self, b, vk):
-        return bool(b) and b["vk"] == vk and set(b.get("mods", [])) <= self.pressed
+        if not b or b["vk"] != vk:
+            return False
+        req = {normalize_mod(m) for m in b.get("mods", [])}
+        cur = {normalize_mod(m) for m in self._active_mods()}
+        return req <= cur
 
     def _handle_hotkeys(self, vk):
         c = self.cfg
@@ -830,7 +865,7 @@ class App:
             elif not (self.mon_thread and self.mon_thread.is_alive()):
                 self.mon_thread = threading.Thread(target=self.monitor_loop, daemon=True)
                 self.mon_thread.start()
-        self.log("체력·마력 감시를 켰습니다." if self.mon_on else "체력·마력 감시를 껐습니다.")
+        self.log("체력·마력·시력 감시를 켰습니다." if self.mon_on else "체력·마력·시력 감시를 껐습니다.")
         self.refresh_run_state()
 
     def all_on(self):
@@ -872,7 +907,7 @@ class App:
         while self.mon_on:
             texts = {}
             hits = []
-            for kind in ("mp", "hp", "dark"):
+            for kind in ("hp", "mp", "dark"):
                 r = self.cfg["rules"][kind]
                 if not (r["on"] and r["region"]):
                     continue
@@ -880,12 +915,11 @@ class App:
                     img = grab(r["region"])
                     if kind == "dark":
                         d, t = dark_stats(img)
-                        texts[kind] = f"검정 {d}/{t}"
-                        hit = d * 100 / t > r["thr"]
+                        pct_dark = d * 100 / t
+                        texts[kind] = f"검정 {pct_dark:.0f}%"
+                        hit = pct_dark > r["thr"]
                     else:
-                        if not r["ref"]:
-                            continue
-                        pct = bar_ratio(img, r["ref"], invert=bool(r.get("invert", False))) * 100
+                        pct = bar_ratio_by_color(img, kind, invert=bool(r.get("invert", False))) * 100
                         texts[kind] = f"{pct:.0f}%"
                         hit = pct < r["thr"]
                 except Exception:
@@ -1161,7 +1195,6 @@ class App:
         self.buff_run_btn = self.button(body, "", self.toggle_buff)
         self.buff_run_btn.pack(fill="x", pady=(8, 0), ipady=4)
 
-        # ---- 동행자 소환 + 전체마법 (편집 가능)
         comp = c["companion"]
         outer, body = self.card(parent, "동행자 소환 + 전체마법", "실행 키·스킬 이름 수정 가능")
         outer.pack(fill="x", pady=(8, 0))
@@ -1214,15 +1247,15 @@ class App:
 
     def _build_right(self, parent):
         c = self.cfg
-        outer, body = self.card(parent, "체력·마력", "Ctrl+키패드 지정 가능")
+        outer, body = self.card(parent, "체력·마력·시력", "Ctrl+키패드 지정 가능")
         outer.pack(fill="x")
         r = tk.Frame(body, bg=PANEL)
         r.pack(fill="x", pady=(0, 6))
         tk.Label(r, text="켜고 끄는 키", bg=PANEL, fg=DIM, font=FONT).pack(side="left", padx=(0, 8))
         self.chip(r, lambda: c["monitor_toggle"], self.setter_for(c, "monitor_toggle"), clearable=True).pack(side="left")
 
-        self._build_rule(body, "hp", "체력이 낮으면 (자힐)", RED, "막대 지정", True)
-        self._build_rule(body, "mp", "마력이 낮으면 (공력증강)", BLUE, "막대 지정", True)
+        self._build_rule(body, "hp", "체력이 낮으면 (빨간 막대)", RED, "막대 지정", True)
+        self._build_rule(body, "mp", "마력이 낮으면 (파란 막대)", BLUE, "막대 지정", True)
         self._build_rule(body, "dark", "어두워지면 (시력회복)", "#b58cff", "그림 칸 지정", False)
 
         self.mon_run_btn = self.button(body, "", self.toggle_monitor)
@@ -1277,75 +1310,3 @@ class App:
     def show_meters(self, texts):
         for kind, (meter, status) in self.meter.items():
             if not self.mon_on:
-                meter.config(text="")
-                status.config(text="감시 꺼짐", fg=DIM)
-            elif kind in texts:
-                meter.config(text=texts[kind])
-                status.config(text="감시 중", fg=GREEN)
-            else:
-                meter.config(text="")
-                status.config(text="감시 안 함", fg=DIM)
-
-    def pick_region(self, kind, is_bar, refresh_ok):
-        if ImageGrab is None:
-            self.log("Pillow가 없습니다.")
-            return
-        hint = "가득 찬 막대를 드래그하세요" if is_bar else "어두워지는 영역을 드래그하세요"
-        self.root.withdraw()
-
-        def done(box):
-            def finish():
-                self.root.deiconify()
-                if box is None:
-                    return
-                r = self.cfg["rules"][kind]
-                try:
-                    img = grab(box)
-                    r["region"] = list(box)
-                    if is_bar:
-                        r["ref"] = list(dominant_color(img))
-                        self.log(f"{kind} 막대 지정: {tuple(box)}, 색 {tuple(r['ref'])}")
-                    else:
-                        d, t = dark_stats(img)
-                        self.log(f"그림 칸 지정: {tuple(box)} (검정 {d}/{t})")
-                except Exception as e:
-                    self.log(f"영역 지정 실패: {e}")
-                refresh_ok()
-            self.root.after(300, finish)
-
-        RegionPicker(self.root, done, hint)
-
-    def refresh_run_state(self):
-        on = self.buff_on or self.mon_on
-        parts = [p for p, flag in (("버프", self.buff_on), ("감시", self.mon_on)) if flag]
-        self.state_dot.config(text=("작동 중 (" + "·".join(parts) + ") ●") if on else "대기 중 ●",
-                              fg=GREEN if on else DIM)
-        self.buff_run_btn.config(
-            text="버프 끄기  (지금 켜져 있음)" if self.buff_on else "버프 켜기  (지금 꺼져 있음)",
-            bg=GREEN if self.buff_on else CARD, fg="#08210f" if self.buff_on else FG)
-        self.mon_run_btn.config(
-            text="감시 끄기  (지금 켜져 있음)" if self.mon_on else "감시 켜기  (지금 꺼져 있음)",
-            bg=GREEN if self.mon_on else CARD, fg="#08210f" if self.mon_on else FG)
-
-
-def enable_dpi_awareness():
-    if not IS_WIN:
-        return
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
-
-
-def main():
-    enable_dpi_awareness()
-    root = tk.Tk()
-    App(root)
-    root.mainloop()
-
-
-if __name__ == "__main__":
-    main()
