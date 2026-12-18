@@ -237,6 +237,12 @@ def numlock_tap():
     key_event(VK_NUMLOCK, True)
 
 
+def _ensure_numlock_on(step):
+    if not numlock_is_on():
+        numlock_tap()
+        time.sleep(step)
+
+
 _u32_ready = False
 
 
@@ -334,29 +340,50 @@ def grab(bbox):
         return ImageGrab.grab(bbox=tuple(bbox)).convert("RGB")
 
 
-def _is_black_pixel(r, g, b, thr=42):
+def _is_green_digit(r, g, b):
+    return (g - max(r, b)) >= 18 and g >= 65
+
+
+def _is_black_bg(r, g, b, thr=48):
     return max(r, g, b) <= thr
 
 
 def bar_ratio_by_color(img, kind, invert=False):
     """
-    100% 기준 막대 영역에서 검정 소진 구간을 제외한 잔량 비율(0~1).
-    초록 숫자 외곽선 간섭을 줄이기 위해 상/하단 얇은 띠 2줄을 샘플링한다.
+    초록 숫자를 제외한 영역에서 빨강(HP)/파랑(MP) 게이지 잔량 비율(0~1)을 계산한다.
     """
     w, h = img.size
     if w <= 0 or h <= 0:
         return 0.0
     px = img.load()
-    rows = [max(0, int(h * 0.16)), min(h - 1, int(h * 0.84))] if h >= 6 else [h // 2]
-    ratios = []
-    for y in rows:
-        non_black = 0
-        for x in range(w):
+
+    y_start = 1 if h > 4 else 0
+    y_end = h - 1 if h > 4 else h
+    col_ratios = []
+
+    for x in range(w):
+        colored = 0
+        black = 0
+        for y in range(y_start, y_end):
             r, g, b = px[x, y][:3]
-            if not _is_black_pixel(r, g, b, thr=42):
-                non_black += 1
-        ratios.append(non_black / w)
-    ratio = sum(ratios) / len(ratios)
+            if _is_green_digit(r, g, b):
+                continue
+            if _is_black_bg(r, g, b):
+                black += 1
+                continue
+            if kind == "hp":
+                if r >= 90 and (r - b) >= 35:
+                    colored += 1
+            else:
+                if b >= 85 and (b - r) >= 20:
+                    colored += 1
+        total = colored + black
+        if total > 0:
+            col_ratios.append(colored / total)
+
+    if not col_ratios:
+        return 0.0
+    ratio = max(0.0, min(1.0, sum(col_ratios) / len(col_ratios)))
     return (1.0 - ratio) if invert else ratio
 
 
@@ -592,9 +619,8 @@ class App:
         self._build_ui()
         self._apply_topmost()
 
-        kwargs = {"win32_event_filter": self._win_filter} if IS_WIN else {}
         self.listener = keyboard.Listener(on_press=self._on_press,
-                                          on_release=self._on_release, **kwargs)
+                                          on_release=self._on_release)
         self.listener.daemon = True
         self.listener.start()
 
@@ -691,9 +717,6 @@ class App:
                 gate.release()
         threading.Thread(target=worker, daemon=True).start()
 
-    def _win_filter(self, msg, data):
-        return not (data.flags & 0x10)
-
     def begin_capture(self, done, cancel, mods, numpad_only):
         old = self.capture_req
         if old:
@@ -768,22 +791,17 @@ class App:
         elif self._match(c["all_off"], vk):
             self.ui(self.all_off)
 
-    def _ensure_numlock(self, step):
-        if not numlock_is_on():
-            numlock_tap()
-            time.sleep(step)
-
     def act_lock(self):
         keys = list(self.cfg["lock_keys"])
         if not keys:
             self.log("걸 키가 없습니다.")
             return
-        step = max(0.03, _safe_float(self.cfg["step_ms"], 150) / 1000)
-        refocused = refocus_game(self.cfg["game_title"]) if self.cfg["refocus"] else False
-        if refocused:
+        step = max(0.04, _safe_float(self.cfg["step_ms"], 150) / 1000)
+        if self.cfg["refocus"]:
+            refocus_game(self.cfg["game_title"])
             time.sleep(step)
         with SEND_LOCK:
-            self._ensure_numlock(step)
+            _ensure_numlock_on(step)
             for vk in keys:
                 key_event(vk, False)
                 time.sleep(step)
@@ -792,21 +810,19 @@ class App:
             for vk in keys:
                 key_event(vk, True)
                 time.sleep(step)
-            self._ensure_numlock(step)
         self.locked = True
-        self.log("넘락을 걸었습니다.")
+        self.log("넘락을 걸었습니다. (끄기 전까지 유지)")
 
     def act_unlock(self):
         keys = list(self.cfg["lock_keys"])
-        step = max(0.03, _safe_float(self.cfg["step_ms"], 150) / 1000)
+        step = max(0.04, _safe_float(self.cfg["step_ms"], 150) / 1000)
         if self.cfg["refocus"]:
             refocus_game(self.cfg["game_title"])
             time.sleep(step)
         with SEND_LOCK:
-            self._ensure_numlock(step)
             for vk in keys:
                 force_up(vk)
-                time.sleep(0.02)
+                time.sleep(0.03)
         self.locked = False
         self.log("넘락을 풀었습니다.")
 
