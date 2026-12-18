@@ -99,6 +99,8 @@ SHIFT_VKS = {0x10, 0xA0, 0xA1}
 ALT_VKS = {0x12, 0xA4, 0xA5}
 MOD_VKS = CTRL_VKS | SHIFT_VKS | ALT_VKS | {0x5B, 0x5C}
 
+SEND_LOCK = threading.Lock()
+
 
 def normalize_mod(vk):
     if vk in CTRL_VKS:
@@ -188,7 +190,6 @@ def key_event(vk, up):
             if up:
                 flags |= KEYEVENTF_KEYUP
             ok = _send(0, info["scan"], flags)
-            # Ctrl+키패드 조합에서 스캔코드만 무시되는 게임 대비 VK 보조 전송
             if vk in NUMPAD_VKS:
                 _send(vk, 0, KEYEVENTF_KEYUP if up else 0)
             return ok
@@ -214,17 +215,18 @@ def send_binding(b, hold=0.04):
         nm = normalize_mod(m)
         if nm not in mods:
             mods.append(nm)
-    try:
-        for m in mods:
-            key_event(m, False)
-        if mods:
-            time.sleep(0.03)
-        key_event(b["vk"], False)
-        time.sleep(hold)
-        key_event(b["vk"], True)
-    finally:
-        for m in reversed(mods):
-            force_up(m)
+    with SEND_LOCK:
+        try:
+            for m in mods:
+                key_event(m, False)
+            if mods:
+                time.sleep(0.03)
+            key_event(b["vk"], False)
+            time.sleep(hold)
+            key_event(b["vk"], True)
+        finally:
+            for m in reversed(mods):
+                force_up(m)
 
 
 def numlock_is_on():
@@ -340,29 +342,32 @@ def grab(bbox):
 
 
 def _pixel_matches_bar(r, g, b, kind):
-    # 빨간 체력바 / 파란 마력바 판별 (어두운 그라데이션과 초록 숫자 글씨 겹침 완화)
     if kind == "hp":
-        return r >= 75 and r > g * 1.25 and r > b * 1.25
+        return r >= 65 and r >= g * 1.05 and (r - b) >= 18
     if kind == "mp":
-        return b >= 70 and b > r * 1.15 and (b - r) >= 15
+        mx = max(r, g, b)
+        return mx >= 55 and b >= r * 0.92 and (b >= 65 or (b - r) >= 8)
     return False
 
 
 def bar_ratio_by_color(img, kind, invert=False):
-    """왼쪽->오른쪽 고갈형 게이지 비율(0~1). 검정으로 줄어들수록 감소."""
+    """왼쪽->오른쪽 고갈형 게이지 비율(0~1). 하단 밴드 위주 판정."""
     w, h = img.size
     if w <= 0 or h <= 0:
         return 0.0
     px = img.load()
+    y_start = int(h * 0.55) if h >= 8 else 0
+    y_end = max(y_start + 1, int(h * 0.92))
+    band_h = y_end - y_start
+
     active_cols = 0
     for x in range(w):
-        matched = 0
-        for y in range(h):
+        matched_band = 0
+        for y in range(y_start, y_end):
             r, g, b = px[x, y][:3]
             if _pixel_matches_bar(r, g, b, kind):
-                matched += 1
-        # 세로줄에 글씨가 겹쳐도 게이지 색이 일정 비율 이상이면 채움으로 간주
-        if matched * 5 >= h:
+                matched_band += 1
+        if matched_band * 3 >= band_h:
             active_cols += 1
     ratio = active_cols / w
     return (1.0 - ratio) if invert else ratio
@@ -423,14 +428,14 @@ DEFAULT = {
     "companion": {
         "on": True,
         "hold_ms": 40,
-        "trigger": _bind(0x2E),  # Delete
+        "trigger": _bind(0x2E),
         "skills": {
             "paryeok": _skill("파력무참", ord("I")),
             "gwihon": _skill("귀혼추혼소", ord("X")),
-            "summon": _skill("동행자 소환", 0x78),  # F9
+            "summon": _skill("동행자 소환", 0x78),
             "power": _skill("공력증강", ord("2")),
             "baekho": _skill("백호의희원첨", ord("D")),
-            "aoe": _skill("전체마법", 0x77),        # F8
+            "aoe": _skill("전체마법", 0x77),
         },
         "delays": {
             "after_paryeok": 300,
@@ -468,6 +473,14 @@ def load_cfg():
         buffs.append({"on": False, "key": None, "sec": 600})
     cfg["buffs"] = buffs[:12]
     return cfg
+
+
+def _safe_float(val, default):
+    try:
+        v = float(val)
+        return v if v > 0 else default
+    except Exception:
+        return default
 
 
 class RegionPicker(tk.Toplevel):
@@ -572,7 +585,8 @@ class App:
 
         self.pressed = set()
         self.capture_req = None
-        self.busy = threading.Lock()
+        self.lock_busy = threading.Lock()
+        self.comp_busy = threading.Lock()
         self.q = queue.Queue()
         self.log_lock = threading.Lock()
         self.log_text = None
@@ -624,7 +638,8 @@ class App:
         try:
             with self.log_lock:
                 with open(os.path.join(app_dir(), "helper.log"), "a", encoding="utf-8") as f:
-                    f.write(line + "\n")
+                    f.write(line + "
+")
         except Exception:
             pass
         self.ui(self._append_log, line)
@@ -634,7 +649,8 @@ class App:
             return
         t = self.log_text
         t.config(state="normal")
-        t.insert("end", line + "\n")
+        t.insert("end", line + "
+")
         if int(t.index("end-1c").split(".")[0]) > 300:
             t.delete("1.0", "50.0")
         t.see("end")
@@ -678,16 +694,16 @@ class App:
             return False
         return game_focused(title)
 
-    def run_async(self, fn, *a):
+    def run_task(self, gate, fn, *a):
         def worker():
-            if not self.busy.acquire(blocking=False):
+            if not gate.acquire(blocking=False):
                 return
             try:
                 fn(*a)
             except Exception as e:
                 self.log(f"오류: {e}")
             finally:
-                self.busy.release()
+                gate.release()
         threading.Thread(target=worker, daemon=True).start()
 
     def _win_filter(self, msg, data):
@@ -753,11 +769,11 @@ class App:
         if not self.hotkeys_allowed():
             return
         if self._match(c["lock_trigger"], vk):
-            self.run_async(self.act_lock)
+            self.run_task(self.lock_busy, self.act_lock)
         elif self._match(c["unlock_trigger"], vk):
-            self.run_async(self.act_unlock)
+            self.run_task(self.lock_busy, self.act_unlock)
         elif self._match(c["companion"]["trigger"], vk) and c["companion"]["on"]:
-            self.run_async(self.act_companion)
+            self.run_task(self.comp_busy, self.act_companion)
         elif self._match(c["buff_toggle"], vk):
             self.ui(self.toggle_buff)
         elif self._match(c["monitor_toggle"], vk):
@@ -772,40 +788,42 @@ class App:
         if not keys:
             self.log("걸 키가 없습니다.")
             return
-        step = max(0.03, self.cfg["step_ms"] / 1000)
+        step = max(0.03, _safe_float(self.cfg["step_ms"], 150) / 1000)
         refocused = refocus_game(self.cfg["game_title"]) if self.cfg["refocus"] else False
         if refocused:
             time.sleep(step)
         if not numlock_is_on():
             numlock_tap()
             time.sleep(step)
-        for vk in keys:
-            force_up(vk)
-        time.sleep(step)
-        for vk in keys:
-            key_event(vk, False)
+        with SEND_LOCK:
+            for vk in keys:
+                force_up(vk)
             time.sleep(step)
-        numlock_tap()
-        time.sleep(step)
-        for vk in keys:
-            key_event(vk, True)
+            for vk in keys:
+                key_event(vk, False)
+                time.sleep(step)
+            numlock_tap()
             time.sleep(step)
-        numlock_tap()
+            for vk in keys:
+                key_event(vk, True)
+                time.sleep(step)
+            numlock_tap()
         self.locked = True
         self.log("넘락을 걸었습니다.")
 
     def act_unlock(self):
         keys = list(self.cfg["lock_keys"])
-        step = max(0.03, self.cfg["step_ms"] / 1000)
+        step = max(0.03, _safe_float(self.cfg["step_ms"], 150) / 1000)
         if self.cfg["refocus"]:
             refocus_game(self.cfg["game_title"])
             time.sleep(step)
         if not numlock_is_on():
             numlock_tap()
             time.sleep(step)
-        for vk in keys:
-            force_up(vk)
-            time.sleep(0.02)
+        with SEND_LOCK:
+            for vk in keys:
+                force_up(vk)
+                time.sleep(0.02)
         self.locked = False
         self.log("넘락을 풀었습니다.")
 
@@ -813,21 +831,22 @@ class App:
         if not self.can_auto_send():
             self.log("동행자 소환: 게임 창이 맨 앞일 때만 실행됩니다.")
             return
-        comp = self.cfg["companion"]
-        hold = max(0.02, float(comp["hold_ms"]) / 1000)
+        comp = copy.deepcopy(self.cfg["companion"])
+        hold = max(0.02, _safe_float(comp["hold_ms"], 40) / 1000)
         d = comp["delays"]
         sk = comp["skills"]
 
         time.sleep(0.05)
-        for m in (0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5):
-            force_up(m)
+        with SEND_LOCK:
+            for m in (0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5):
+                force_up(m)
 
         def run_skill(key_name_id, after_ms):
             item = sk[key_name_id]
             if item["key"]:
                 self.log(f"[소환] {item['label']} -> {fmt_binding(item['key'])}")
                 send_binding(item["key"], hold=hold)
-            time.sleep(max(0.02, float(after_ms) / 1000))
+            time.sleep(max(0.02, _safe_float(after_ms, 100) / 1000))
 
         run_skill("paryeok", d["after_paryeok"])
         run_skill("gwihon", d["after_gwihon"])
@@ -888,63 +907,84 @@ class App:
 
     def buff_loop(self):
         due = {}
+        last_skip_log = 0.0
         while self.buff_on:
-            now = time.time()
-            for i, row in enumerate(self.cfg["buffs"]):
-                if row["on"] and row["key"] and i not in due:
-                    due[i] = now if self.cfg["buff_now"] else now + max(1, row["sec"])
-            for i in sorted(due):
-                row = self.cfg["buffs"][i]
-                if not (row["on"] and row["key"]):
-                    due.pop(i, None)
-                    continue
-                if time.time() >= due[i]:
-                    if self.busy.locked() or not self.can_auto_send():
-                        due[i] = time.time() + 1
+            try:
+                now = time.time()
+                buffs = copy.deepcopy(self.cfg["buffs"])
+                buff_now = bool(self.cfg.get("buff_now", True))
+                for i, row in enumerate(buffs):
+                    if row["on"] and row["key"] and i not in due:
+                        due[i] = now if buff_now else now + _safe_float(row["sec"], 600)
+                for i in list(due.keys()):
+                    row = buffs[i]
+                    if not (row["on"] and row["key"]):
+                        due.pop(i, None)
                         continue
-                    send_binding(row["key"])
-                    due[i] = time.time() + max(1, float(row["sec"]))
-                    time.sleep(0.15)
+                    if now >= due[i]:
+                        if not self.can_auto_send():
+                            if now - last_skip_log > 5:
+                                last_skip_log = now
+                                self.log("[버프] 게임 창 비활성으로 보류")
+                            due[i] = now + 1
+                            continue
+                        send_binding(row["key"])
+                        due[i] = time.time() + _safe_float(row["sec"], 600)
+                        time.sleep(0.15)
+            except Exception as e:
+                self.log(f"[버프] 루프 오류: {e}")
             time.sleep(0.2)
 
     def monitor_loop(self):
         last = {"mp": 0.0, "hp": 0.0, "dark": 0.0}
         last_ui = 0.0
+        last_skip_log = 0.0
         while self.mon_on:
-            texts = {}
-            hits = []
-            for kind in ("hp", "mp", "dark"):
-                r = self.cfg["rules"][kind]
-                if not (r["on"] and r["region"]):
-                    continue
-                try:
-                    img = grab(r["region"])
-                    if kind == "dark":
-                        d, t = dark_stats(img)
-                        pct_dark = d * 100 / t
-                        texts[kind] = f"검정 {pct_dark:.0f}%"
-                        hit = pct_dark > r["thr"]
-                    else:
-                        pct = bar_ratio_by_color(img, kind, invert=bool(r.get("invert", False))) * 100
-                        texts[kind] = f"{pct:.0f}%"
-                        hit = pct < r["thr"]
-                except Exception:
-                    texts[kind] = "캡처 실패"
-                    continue
-                if hit and r["key"] and time.time() - last[kind] >= float(r["interval"]):
-                    hits.append(kind)
-            for kind in hits:
-                if self.busy.locked() or not self.can_auto_send():
-                    break
-                r = self.cfg["rules"][kind]
-                send_binding(r["key"])
-                last[kind] = time.time()
-                if time.time() - self._last_heal_log.get(kind, 0) > 3:
-                    self._last_heal_log[kind] = time.time()
-                    self.log(f"{kind.upper()} 회복 키({fmt_binding(r['key'])}) 입력 ({texts.get(kind, '')})")
-            if time.time() - last_ui > 0.3:
-                last_ui = time.time()
-                self.ui(self.show_meters, texts)
+            try:
+                texts = {}
+                hits = []
+                rules = copy.deepcopy(self.cfg["rules"])
+                now = time.time()
+                for kind in ("hp", "mp", "dark"):
+                    r = rules[kind]
+                    if not (r["on"] and r["region"]):
+                        continue
+                    try:
+                        img = grab(r["region"])
+                        if kind == "dark":
+                            d, t = dark_stats(img)
+                            pct_dark = d * 100 / t
+                            texts[kind] = f"검정 {pct_dark:.0f}%"
+                            hit = pct_dark > _safe_float(r["thr"], 80)
+                        else:
+                            pct = bar_ratio_by_color(img, kind, invert=bool(r.get("invert", False))) * 100
+                            texts[kind] = f"{pct:.0f}%"
+                            hit = pct < _safe_float(r["thr"], 50)
+                    except Exception as e:
+                        texts[kind] = "캡처 실패"
+                        if now - last_skip_log > 5:
+                            last_skip_log = now
+                            self.log(f"[감시] {kind} 캡처 오류: {e}")
+                        continue
+                    if hit and r["key"] and now - last[kind] >= _safe_float(r["interval"], 0.3):
+                        hits.append(kind)
+                for kind in hits:
+                    r = rules[kind]
+                    if not self.can_auto_send():
+                        if time.time() - last_skip_log > 5:
+                            last_skip_log = time.time()
+                            self.log(f"[감시] 게임 창 비활성으로 {kind.upper()} 키 보류")
+                        continue
+                    send_binding(r["key"])
+                    last[kind] = time.time()
+                    if time.time() - self._last_heal_log.get(kind, 0) > 3:
+                        self._last_heal_log[kind] = time.time()
+                        self.log(f"{kind.upper()} 회복 키({fmt_binding(r['key'])}) 입력 ({texts.get(kind, '')})")
+                if time.time() - last_ui > 0.3:
+                    last_ui = time.time()
+                    self.ui(self.show_meters, texts)
+            except Exception as e:
+                self.log(f"[감시] 루프 오류: {e}")
             time.sleep(0.1)
         self.ui(self.show_meters, {})
 
@@ -1037,7 +1077,7 @@ class App:
         self.bottom = tk.Frame(root, bg=BG)
         self.bottom.pack(fill="x", padx=14, pady=(10, 12))
         self.button(self.bottom, "지금 실행 (넘락 걸기)",
-                    lambda: self.run_async(self.act_lock), bg=YELLOW, fg="#2b1d00"
+                    lambda: self.run_task(self.lock_busy, self.act_lock), bg=YELLOW, fg="#2b1d00"
                     ).pack(side="left", fill="x", expand=True, ipady=8, padx=(0, 8))
         self.button(self.bottom, "전체 켜기", self.all_on, bg=GREEN, fg="#08210f"
                     ).pack(side="left", ipady=8, padx=2)
@@ -1104,7 +1144,7 @@ class App:
         tk.Label(r2, text="푸는 키", bg=PANEL, fg=DIM, font=FONT).pack(side="left", padx=(0, 8))
         self.chip(r2, lambda: c["unlock_trigger"], self.setter_for(c, "unlock_trigger"),
                   clearable=True).pack(side="left")
-        self.button(r2, "지금 풀기", lambda: self.run_async(self.act_unlock)).pack(side="right")
+        self.button(r2, "지금 풀기", lambda: self.run_task(self.lock_busy, self.act_unlock)).pack(side="right")
 
         outer, body = self.card(parent, "걸 키", "눌러서 변경 · × 로 삭제")
         outer.pack(fill="x", pady=(0, 8))
@@ -1211,7 +1251,7 @@ class App:
         tk.Label(top, text="누름 유지", bg=PANEL, fg=DIM, font=FONT_S).pack(side="left", padx=(8, 2))
         self.entry(top, comp, "hold_ms", int, 4).pack(side="left")
         tk.Label(top, text="ms", bg=PANEL, fg=DIM, font=FONT_S).pack(side="left", padx=(2, 8))
-        self.button(top, "지금 실행", lambda: self.run_async(self.act_companion)).pack(side="right")
+        self.button(top, "지금 실행", lambda: self.run_task(self.comp_busy, self.act_companion)).pack(side="right")
 
         trig = tk.Frame(body, bg=PANEL)
         trig.pack(fill="x", pady=(0, 6))
@@ -1313,7 +1353,7 @@ class App:
                  bg=PANEL, fg=DIM, font=FONT_S).pack(side="left", padx=4)
         self.entry(l3, r, "interval", float, 4).pack(side="left")
         tk.Label(l3, text="초 간격", bg=PANEL, fg=DIM, font=FONT_S).pack(side="left", padx=4)
-        self.button(l3, "키 시험", lambda: self.run_async(self.test_key, r["key"])).pack(side="right")
+        self.button(l3, "키 시험", lambda: threading.Thread(target=self.test_key, args=(r["key"],), daemon=True).start()).pack(side="right")
 
         status = tk.Label(inner, text="감시 꺼짐", bg=PANEL, fg=DIM, font=FONT_S, anchor="w")
         status.pack(fill="x", pady=(4, 0))
