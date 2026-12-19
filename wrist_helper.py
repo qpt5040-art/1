@@ -301,6 +301,14 @@ def _u32():
         u.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
         u.IsWindowVisible.argtypes = [ctypes.c_void_p]
         u.SwitchToThisWindow.argtypes = [ctypes.c_void_p, ctypes.c_bool]
+        u.IsIconic.argtypes = [ctypes.c_void_p]
+        u.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        u.BringWindowToTop.argtypes = [ctypes.c_void_p]
+        u.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        u.SetFocus.argtypes = [ctypes.c_void_p]
+        u.SetFocus.restype = ctypes.c_void_p
+        u.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        u.AttachThreadInput.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_bool]
         _u32_ready = True
     return u
 
@@ -373,7 +381,45 @@ def refocus_game(title):
             time.sleep(0.2)
         u.SwitchToThisWindow(hwnd, True)
         time.sleep(0.25)
+        focus_game(title, 0.6)              # 앞으로 + 키보드 입력 포커스까지 확실히
         return True
+    except Exception:
+        return False
+
+
+def focus_game(title, timeout=1.0):
+    """게임 창을 맨 앞으로 가져오고 키보드 입력 포커스까지 맞춥니다. (클릭 없이)"""
+    if not IS_WIN or not title:
+        return False
+    try:
+        u = _u32()
+        k = ctypes.windll.kernel32
+        hwnd = find_hwnd(title)
+        if not hwnd:
+            return False
+        if u.IsIconic(hwnd):
+            u.ShowWindow(hwnd, 9)                      # 최소화돼 있으면 복원
+        fg = u.GetForegroundWindow()
+        cur = k.GetCurrentThreadId()
+        fg_t = u.GetWindowThreadProcessId(fg, None) if fg else 0
+        gm_t = u.GetWindowThreadProcessId(hwnd, None)
+        attached = []
+        for t in {fg_t, gm_t}:                         # 앞 창/게임 창의 입력 큐에 잠깐 붙어서 포커스 이동 허용
+            if t and t != cur and u.AttachThreadInput(cur, t, True):
+                attached.append(t)
+        try:
+            u.BringWindowToTop(hwnd)
+            u.SetForegroundWindow(hwnd)
+            u.SetFocus(hwnd)
+        finally:
+            for t in attached:
+                u.AttachThreadInput(cur, t, False)
+        end = time.time() + timeout
+        while time.time() < end:
+            if game_focused(title):
+                return True
+            time.sleep(0.05)
+        return game_focused(title)
     except Exception:
         return False
 
@@ -482,6 +528,9 @@ DEFAULT = {
     "lock_keys": [0x61, 0x63, 0x64, 0x67, 0x68, 0x69],
     "refocus": True,
     "step_ms": 150,
+    "press_ms": 60,                         # 버프/회복 키를 누르고 있는 시간
+    "lead_ms": 80,                          # Ctrl 같은 수식키를 먼저 누르고 기다리는 시간
+    "lock_delays": {},                      # 걸 키별 대기(ms): {"97": 50, ...}
     "buff_toggle": _bind(0x6F),             # 키패드 /
     "buff_now": True,
     "buffs": [{"on": False, "key": None, "sec": 600} for _ in range(12)],
@@ -531,6 +580,14 @@ def load_cfg():
     while len(buffs) < 12:
         buffs.append({"on": False, "key": None, "sec": 600})
     cfg["buffs"] = buffs[:12]
+    seen, uniq = set(), []
+    for vk in cfg.get("lock_keys", []):          # 같은 키가 두 번 들어 있으면 한 번만
+        if vk not in seen:
+            seen.add(vk)
+            uniq.append(vk)
+    cfg["lock_keys"] = uniq
+    if not isinstance(cfg.get("lock_delays"), dict):
+        cfg["lock_delays"] = {}
     skills = cfg["combo"]["skills"]
     while len(skills) < 6:
         skills.append(copy.deepcopy(DEFAULT["combo"]["skills"][len(skills)]))
@@ -745,6 +802,8 @@ class App:
         self.meter = {}
         self._warned_game = 0.0
         self._last_heal_log = {}
+        self._warned_focus = 0.0
+        self._warned_hotkey = 0.0
         self.alive = True
         self.collapsed = False
         self.keypad = None
@@ -843,11 +902,18 @@ class App:
                 self._warned_game = time.time()
                 self.log("게임 창을 먼저 골라 주세요. (고르기 전에는 자동 입력을 보내지 않습니다)")
             return False
-        return game_focused(title)
+        if game_focused(title):
+            return True
+        if time.time() - self._warned_focus > 15:
+            self._warned_focus = time.time()
+            self.log(f"게임 창이 맨 앞이 아니라서 자동 입력을 건너뜁니다. (지금 앞 창: '{foreground_title() or '없음'}' / "
+                     f"고른 게임 창: '{title}')")
+        return False
 
     def run_async(self, fn, *a):
         def worker():
             if not self.busy.acquire(blocking=False):
+                self.log("지금 다른 동작을 실행 중이라 이번 입력은 무시했습니다. 잠시 뒤 다시 눌러 주세요.")
                 return
             try:
                 with self.input_lock:
@@ -909,24 +975,28 @@ class App:
 
     def _handle_hotkeys(self, vk):
         c = self.cfg
-        if not self.hotkeys_allowed():
-            return
-        if self._match(c["lock_trigger"], vk):
-            self.run_async(self.act_lock)
-        elif self._match(c["unlock_trigger"], vk):
-            self.run_async(self.act_unlock)
-        elif self._match(c["summon"]["trigger"], vk):
-            self.run_async(self.act_summon)
-        elif c["combo"]["on"] and self._match(c["combo"]["trigger"], vk):
-            self.run_async(self.act_combo)
-        elif self._match(c["buff_toggle"], vk):
-            self.ui(self.toggle_buff)
-        elif self._match(c["monitor_toggle"], vk):
-            self.ui(self.toggle_monitor)
-        elif self._match(c["all_on"], vk):
-            self.ui(self.all_on)
-        elif self._match(c["all_off"], vk):
-            self.ui(self.all_off)
+        table = [
+            (c["lock_trigger"], lambda: self.run_async(self.act_lock)),
+            (c["unlock_trigger"], lambda: self.run_async(self.act_unlock)),
+            (c["summon"]["trigger"], lambda: self.run_async(self.act_summon)),
+            (c["combo"]["trigger"] if c["combo"]["on"] else None,
+             lambda: self.run_async(self.act_combo)),
+            (c["buff_toggle"], lambda: self.ui(self.toggle_buff)),
+            (c["monitor_toggle"], lambda: self.ui(self.toggle_monitor)),
+            (c["all_on"], lambda: self.ui(self.all_on)),
+            (c["all_off"], lambda: self.ui(self.all_off)),
+        ]
+        for b, fn in table:
+            if self._match(b, vk):
+                if not self.hotkeys_allowed():
+                    if time.time() - self._warned_hotkey > 5:
+                        self._warned_hotkey = time.time()
+                        self.log(f"단축키({fmt_binding(b)})를 눌렀지만 게임 창이 맨 앞이 아니라서 무시했습니다. "
+                                 f"(지금 앞 창: '{foreground_title() or '없음'}') "
+                                 "맨 위 '단축키: 게임 창에서만'을 눌러 '어디서나'로 바꾸면 어느 창에서든 동작해요.")
+                    return
+                fn()
+                return
 
     # ------------------------------------------------------------ 동작: 넘락 / 소환
     def act_lock(self, refocus=None, clean=True, keys=None, quiet=False, fast=False):
@@ -940,6 +1010,11 @@ class App:
         step = max(0.03, self.cfg["step_ms"] / 1000)
         if fast:
             step = min(step, 0.05)
+
+        def wait_for(vk):                   # 키마다 정한 대기(ms)가 있으면 그것을, 없으면 단계 대기를 씀
+            w = self.lock_wait(vk, step)
+            return min(w, 0.05) if fast else w
+
         refocused = False
         if self.cfg["refocus"] if refocus is None else refocus:
             refocused = refocus_game(self.cfg["game_title"])
@@ -951,25 +1026,32 @@ class App:
             for vk in keys:             # 남아 있을지 모르는 눌림 상태 정리
                 force_up(vk)
             time.sleep(step)
-        for vk in keys:                 # 1) 걸 키를 누르고
+        for vk in keys:                 # 1) 걸 키를 위에서부터 차례로 누르고
             key_event(vk, False)
-            time.sleep(step)
+            time.sleep(wait_for(vk))
         numlock_tap()                   # 2) NumLock을 꺼서
         time.sleep(step)
-        for vk in keys:                 # 3) 키를 뗀다 (게임은 아직 눌린 걸로 앎)
+        for vk in keys:                 # 3) 같은 순서로 키를 뗀다 (게임은 아직 눌린 걸로 앎)
             key_event(vk, True)
-            time.sleep(step)
+            time.sleep(wait_for(vk))
         numlock_tap()                   # 4) NumLock을 다시 켬 (불 들어옴)
         time.sleep(step)
         self.locked = True
         if not quiet:
             self.log("넘락을 걸었습니다." + (" (게임 창을 한 번 껐다 켰습니다)" if refocused else ""))
 
-    def act_unlock(self):
+    def lock_wait(self, vk, default):
+        d = self.cfg["lock_delays"].get(str(vk))
+        try:
+            return max(0.02, int(d) / 1000) if d is not None else default
+        except (TypeError, ValueError):
+            return default
+
+    def act_unlock(self, refocus=None, quiet=False):
         keys = list(self.cfg["lock_keys"])
         step = max(0.03, self.cfg["step_ms"] / 1000)
         refocused = False
-        if self.cfg["refocus"]:
+        if self.cfg["refocus"] if refocus is None else refocus:
             refocused = refocus_game(self.cfg["game_title"])
             time.sleep(step)
         if not numlock_is_on():
@@ -979,7 +1061,8 @@ class App:
             force_up(vk)
             time.sleep(0.02)
         self.locked = False
-        self.log("넘락을 풀었습니다." + (" (게임 창을 한 번 껐다 켰습니다)" if refocused else ""))
+        if not quiet:
+            self.log("넘락을 풀었습니다." + (" (게임 창을 한 번 껐다 켰습니다)" if refocused else ""))
 
     def act_summon(self):
         s = self.cfg["summon"]
@@ -1047,12 +1130,20 @@ class App:
         self.refresh_run_state()
 
     def all_on(self):
+        self.log("전체 켜기를 시작합니다…")
         self.run_async(self.act_all_on)
 
     def act_all_on(self):
-        """넘락 걸기 -> 버프 켜기 -> 체력·마력 감시 켜기 (차례로)"""
+        """넘락 걸기 -> (게임 창 앞으로) -> 버프 켜기 -> 체력·마력 감시 켜기 (차례로)"""
+        title = self.cfg["game_title"]
+        if not title:
+            self.log("⚠ 게임 창을 고르지 않았어요. '창 고르기'를 먼저 해야 버프·회복이 동작합니다.")
         if self.cfg["all_lock"]:
             self.act_lock()
+        if title and not game_focused(title):       # 버튼으로 눌렀거나 창이 바뀐 경우: 게임 창을 앞으로
+            ok = focus_game(title, 1.0)
+            self.log("게임 창을 맨 앞으로 가져왔습니다." if ok else
+                     "게임 창을 맨 앞으로 가져오지 못했어요. 게임 창을 한 번 클릭해 주세요.")
         self.check_conflicts()
         self.ui(self._start_auto)
         self.log("전체 켜기" + (": 넘락 → 버프 → 체력·마력 감시" if self.cfg["all_lock"]
@@ -1061,7 +1152,8 @@ class App:
     def send_auto(self, b):
         """버프/회복 키를 누름. 누른 키가 '걸 키'와 같으면 떼는 순간 걸림이 풀리므로 그 키만 바로 다시 겁니다."""
         with self.input_lock:
-            send_binding(b)
+            send_binding(b, hold=max(0.01, self.cfg["press_ms"] / 1000),
+                         lead=max(0.0, self.cfg["lead_ms"] / 1000))
             if b and self.locked and b["vk"] in self.cfg["lock_keys"]:
                 self.act_lock(refocus=False, clean=False, keys=[b["vk"]], quiet=True, fast=True)
 
@@ -1389,6 +1481,9 @@ class App:
         hold = max(0.005, float(c["hold"]) / 1000)
         skills = c["skills"]
         done = []
+        was_locked = bool(c.get("relock", True) and self.locked)
+        if was_locked:                      # 걸린 키(예: 1번)가 스킬 도중에 눌리지 않게 먼저 풀고 시작
+            self.act_unlock(refocus=False, quiet=True)
         for i, sk in enumerate(skills):
             if not sk["key"]:
                 continue
@@ -1400,8 +1495,8 @@ class App:
             if i < len(skills) - 1:
                 time.sleep(max(0, int(sk["delay"])) / 1000)
         self.log("실행: " + " → ".join(done) if done else "실행할 스킬 키가 없습니다.")
-        if c.get("relock", True) and done:
-            self.act_lock(refocus=False, clean=False)      # 걸린 키를 끊지 않고 다시 걸기
+        if was_locked:
+            self.act_lock(refocus=False, clean=False)      # 스킬이 다 나간 뒤 다시 걸기
 
     def refresh_pre_buttons(self):
         c = self.cfg["combo"]
@@ -1521,7 +1616,7 @@ class App:
         self.button(r2, "지금 풀기", lambda: self.run_async(self.act_unlock)
                     ).pack(side="right")
 
-        outer, body = self.card(parent, "걸 키", "눌러서 변경 · × 로 삭제")
+        outer, body = self.card(parent, "걸 키", "위에서부터 차례로 · 키를 눌러 변경")
         outer.pack(fill="x", pady=(0, 10))
         self.lock_frame = tk.Frame(body, bg=PANEL)
         self.lock_frame.pack(fill="x")
@@ -1539,6 +1634,15 @@ class App:
         self.entry(r, c, "step_ms", int, 6).pack(side="left")
         self.label(r, "ms  (걸리지 않으면 300~500으로 늘려 보세요)", font=FONT_S
                    ).pack(side="left", padx=6)
+        r = tk.Frame(body, bg=PANEL)
+        r.pack(fill="x", pady=(6, 2))
+        self.label(r, "회복·버프 키 누름").pack(side="left", padx=(0, 8))
+        self.entry(r, c, "press_ms", int, 5).pack(side="left")
+        self.label(r, "ms   Ctrl 먼저", font=FONT_S).pack(side="left", padx=6)
+        self.entry(r, c, "lead_ms", int, 5).pack(side="left")
+        self.label(r, "ms", font=FONT_S).pack(side="left", padx=4)
+        self.label(body, "회복이 가끔 안 먹으면 두 값을 늘려 보세요 (예: 100 / 120)", font=FONT_S
+                   ).pack(anchor="w", pady=(2, 0))
 
         outer, body = self.card(parent, "로그")
         outer.pack(fill="x")
@@ -1548,30 +1652,46 @@ class App:
         self.button(body, "로그 복사", self.copy_log).pack(anchor="e", pady=(6, 0))
 
     def rebuild_lockkeys(self):
-        for w in self.lock_frame.winfo_children():
+        f = self.lock_frame
+        for w in f.winfo_children():
             w.destroy()
         keys = self.cfg["lock_keys"]
-        col = row = 0
+        dl = self.cfg["lock_delays"]
+        for col, t in enumerate(["순서", "키", "동작", "대기/누름(ms)"]):
+            tk.Label(f, text=t, bg=PANEL, fg=DIM, font=FONT_S).grid(row=0, column=col, padx=4, pady=2)
         for idx, vk in enumerate(keys):
-            cell = tk.Frame(self.lock_frame, bg=CARD)
-            cell.grid(row=row, column=col, padx=3, pady=3, sticky="ew")
-            tk.Button(cell, text=key_name(vk), command=lambda i=idx: self.replace_lockkey(i),
+            r = idx + 1
+            tk.Label(f, text=str(r), bg=PANEL, fg=FG, font=FONT).grid(row=r, column=0, padx=4)
+            tk.Button(f, text=key_name(vk), command=lambda i=idx: self.replace_lockkey(i),
                       relief="flat", bd=0, font=FONT_B, bg=CARD, fg=FG, activebackground=CARD,
-                      padx=8, pady=4, cursor="hand2").pack(side="left")
-            tk.Button(cell, text="×", command=lambda i=idx: self.remove_lockkey(i),
-                      relief="flat", bd=0, font=FONT, bg=CARD, fg=DIM, activebackground=CARD,
-                      cursor="hand2").pack(side="left", padx=(0, 4))
-            col += 1
-            if col == 3:
-                col, row = 0, row + 1
-        add = tk.Button(self.lock_frame, text="+ 키 추가", command=self.add_lockkey, relief="flat",
-                        bd=0, font=FONT, bg=PANEL, fg=DIM, activebackground=PANEL, pady=4,
-                        cursor="hand2", highlightthickness=1, highlightbackground=CARD)
-        add.grid(row=row, column=col, padx=3, pady=3, sticky="ew")
+                      padx=8, pady=3, cursor="hand2", width=9).grid(row=r, column=1, padx=4, pady=2)
+            tk.Label(f, text="누른 채 유지", bg=PANEL, fg=DIM, font=FONT_S).grid(row=r, column=2, padx=4)
+            var = tk.StringVar(value=str(dl.get(str(vk), self.cfg["step_ms"])))
+            var.trace_add("write", lambda *_, vk=vk, var=var: self._set_lock_ms(vk, var.get()))
+            tk.Entry(f, textvariable=var, width=6, bg=CARD, fg=FG, insertbackground=FG,
+                     relief="flat", justify="center", font=FONT).grid(row=r, column=3, padx=4)
+            for c, (txt, cmd) in enumerate((("▲", lambda i=idx: self.move_lockkey(i, -1)),
+                                            ("▼", lambda i=idx: self.move_lockkey(i, 1)),
+                                            ("✕", lambda i=idx: self.remove_lockkey(i)))):
+                tk.Button(f, text=txt, command=cmd, relief="flat", bd=0, font=FONT_S, bg=CARD,
+                          fg=DIM, activebackground=CARD, width=2, cursor="hand2"
+                          ).grid(row=r, column=4 + c, padx=1)
+        add = tk.Button(f, text="+ 키 추가", command=self.add_lockkey, relief="flat", bd=0,
+                        font=FONT, bg=PANEL, fg=DIM, activebackground=PANEL, pady=4, cursor="hand2",
+                        highlightthickness=1, highlightbackground=CARD)
+        add.grid(row=len(keys) + 1, column=0, columnspan=4, padx=3, pady=(6, 2), sticky="ew")
+
+    def _set_lock_ms(self, vk, text):
+        try:
+            self.cfg["lock_delays"][str(vk)] = max(0, int(text))
+        except ValueError:
+            pass
 
     def add_lockkey(self):
         def done(b):
-            if b["vk"] not in self.cfg["lock_keys"]:
+            if b["vk"] in self.cfg["lock_keys"]:
+                self.log(f"{key_name(b['vk'])}은(는) 이미 걸 키에 있어요.")
+            else:
                 self.cfg["lock_keys"].append(b["vk"])
             self.rebuild_lockkeys()
         self.begin_capture(done, self.rebuild_lockkeys, False, True)
@@ -1579,13 +1699,28 @@ class App:
 
     def replace_lockkey(self, idx):
         def done(b):
-            self.cfg["lock_keys"][idx] = b["vk"]
+            keys = self.cfg["lock_keys"]
+            if b["vk"] in keys and keys[idx] != b["vk"]:
+                self.log(f"{key_name(b['vk'])}은(는) 이미 걸 키에 있어요. (같은 키가 두 번 눌리지 않게 막았어요)")
+            else:
+                old = keys[idx]
+                keys[idx] = b["vk"]
+                if old != b["vk"]:
+                    self.cfg["lock_delays"].pop(str(old), None)
             self.rebuild_lockkeys()
         self.begin_capture(done, self.rebuild_lockkeys, False, True)
         self.log("바꿀 넘패드 키를 누르세요. (취소: Esc)")
 
+    def move_lockkey(self, idx, d):
+        keys = self.cfg["lock_keys"]
+        j = idx + d
+        if 0 <= j < len(keys):
+            keys[idx], keys[j] = keys[j], keys[idx]
+            self.rebuild_lockkeys()
+
     def remove_lockkey(self, idx):
-        self.cfg["lock_keys"].pop(idx)
+        vk = self.cfg["lock_keys"].pop(idx)
+        self.cfg["lock_delays"].pop(str(vk), None)
         self.rebuild_lockkeys()
 
     def copy_log(self):
