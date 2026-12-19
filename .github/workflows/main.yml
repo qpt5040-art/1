@@ -1,4 +1,4 @@
-name: Build WristHelper EXE
+name: Build EXE
 
 on:
   push:
