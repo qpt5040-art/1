@@ -486,6 +486,51 @@ def bar_percent(img, snap, tol=35, min_bright=80):
     return sum(1 for s in state if s) * 100 / w
 
 
+class RecoveryWatcher:
+    """'입력이 막혔는지'를 알아채는 감시 (키를 보내거나 화면을 읽지 않고 숫자만 봅니다)
+    1) 회복 키를 여러 번 눌렀는데 막대가 오르지 않으면
+    2) 체력·마력 막대가 한꺼번에 거의 0%로 떨어졌다가 곧 돌아오면 (맵 이동/로딩 화면)
+    -> '입력 복구가 필요하다'는 이유 글자를 돌려줍니다."""
+
+    def __init__(self, presses=6, min_secs=2.0):
+        self.presses, self.min_secs = presses, min_secs
+        self.streak = {}        # 종류 -> (누른 횟수, 처음 누른 시각, 그때 %)
+        self.last_pct = {}
+        self.black_since = None
+
+    def clear(self, kind):
+        self.streak.pop(kind, None)
+
+    def on_reading(self, now, vals):
+        for k, v in vals.items():                       # 막대가 오르는 중이면 '잘 먹히는 것'
+            prev = self.last_pct.get(k)
+            if prev is not None and v > prev + 1.5:
+                self.streak.pop(k, None)
+            self.last_pct[k] = v
+        bars = list(vals.values())
+        if not bars:
+            return None
+        if max(bars) <= 5:                              # 막대가 전부 거의 0% (까만 화면?)
+            if self.black_since is None:
+                self.black_since = now
+            return None
+        if self.black_since is not None:
+            dur = now - self.black_since
+            self.black_since = None
+            if 0.3 <= dur <= 25 and max(bars) >= 60:
+                return f"화면이 까매졌다 돌아옴 ({dur:.0f}초) - 맵 이동으로 보임"
+        return None
+
+    def on_heal(self, kind, now, pct):
+        n, t0, p0 = self.streak.get(kind, (0, now, pct))
+        n += 1
+        self.streak[kind] = (n, t0, p0)
+        if n >= self.presses and now - t0 >= self.min_secs and pct <= p0 + 1.5:
+            self.streak.pop(kind, None)
+            return f"{'체력' if kind == 'hp' else '마력'} 회복 키를 {n}번 눌렀는데 막대가 오르지 않음"
+        return None
+
+
 def dark_stats(img, cols=16, rows=7, thr=30):
     """영역을 cols x rows 칸으로 나눠 중앙 픽셀이 거의 검정인 칸의 수 (검정 칸, 전체 칸)"""
     w, h = img.size
@@ -531,6 +576,10 @@ DEFAULT = {
     "press_ms": 60,                         # 버프/회복 키를 누르고 있는 시간
     "lead_ms": 80,                          # Ctrl 같은 수식키를 먼저 누르고 기다리는 시간
     "lock_delays": {},                      # 걸 키별 대기(ms): {"97": 50, ...}
+    "auto_recover": True,                   # 회복이 안 먹히거나 맵 이동 같으면 입력을 자동으로 다시 잡기
+    "recover_refocus": True,                # 복구할 때 게임 창 껐다 켜기
+    "recover_presses": 6,                   # 회복 키를 이만큼 눌러도 막대가 안 오르면 복구
+    "recover_key": None,                    # 복구 단축키 (선택)
     "buff_toggle": _bind(0x6F),             # 키패드 /
     "buff_now": True,
     "buffs": [{"on": False, "key": None, "sec": 600} for _ in range(12)],
@@ -803,6 +852,8 @@ class App:
         self._warned_game = 0.0
         self._last_heal_log = {}
         self._warned_focus = 0.0
+        self._last_recover = 0.0
+        self._recover_gap = 10.0
         self._warned_hotkey = 0.0
         self.alive = True
         self.collapsed = False
@@ -985,6 +1036,7 @@ class App:
             (c["monitor_toggle"], lambda: self.ui(self.toggle_monitor)),
             (c["all_on"], lambda: self.ui(self.all_on)),
             (c["all_off"], lambda: self.ui(self.all_off)),
+            (c.get("recover_key"), lambda: self.run_async(self.act_recover)),
         ]
         for b, fn in table:
             if self._match(b, vk):
@@ -1149,6 +1201,32 @@ class App:
         self.log("전체 켜기" + (": 넘락 → 버프 → 체력·마력 감시" if self.cfg["all_lock"]
                               else ": 버프 → 체력·마력 감시"))
 
+    def recover_input(self, why, force=False):
+        """게임이 키 입력을 못 받는 상태일 때: 게임 창을 다시 활성화하고 걸린 키를 다시 건다.
+        (전체 켜기를 한 번 더 누르는 것과 비슷한 효과를 자동으로)"""
+        now = time.time()
+        title = self.cfg["game_title"]
+        if not title:
+            return
+        if not force and (now - self._last_recover < self._recover_gap or not game_focused(title)):
+            return
+        recent = (now - self._last_recover) < 90        # 복구해도 계속 안 되면 간격을 점점 늘림 (창이 계속 깜빡이지 않게)
+        self._recover_gap = min(self._recover_gap * 2, 120.0) if recent else 10.0
+        self._last_recover = now
+        self.log(f"입력이 막힌 것 같아 다시 잡습니다 — {why}" +
+                 (" (연속 복구: 회복 아이템/키 설정도 확인해 보세요)" if recent else ""))
+        with self.input_lock:
+            if self.cfg["recover_refocus"]:
+                refocus_game(title)
+            elif not game_focused(title):
+                focus_game(title, 1.0)
+            if self.locked:
+                self.act_lock(refocus=False, clean=True, quiet=True)
+        self.log("입력 복구를 마쳤습니다.")
+
+    def act_recover(self):
+        self.recover_input("직접 누름", force=True)
+
     def send_auto(self, b):
         """버프/회복 키를 누름. 누른 키가 '걸 키'와 같으면 떼는 순간 걸림이 풀리므로 그 키만 바로 다시 겁니다."""
         with self.input_lock:
@@ -1212,9 +1290,9 @@ class App:
     def monitor_loop(self):
         last = {"mp": 0.0, "hp": 0.0, "dark": 0.0}
         last_ui = 0.0
+        watch = RecoveryWatcher(presses=max(2, int(self.cfg.get("recover_presses", 6))))
         while self.mon_on:
-            texts = {}
-            hits = []
+            texts, hits, vals = {}, [], {}
             for kind in ("mp", "hp", "dark"):          # 마력 -> 체력 -> 시력 순
                 r = self.cfg["rules"][kind]
                 if not (r["on"] and r["region"]):
@@ -1232,12 +1310,20 @@ class App:
                             texts[kind] = "다시 지정 필요"
                             continue
                         texts[kind] = f"{pct:.0f}%"
+                        vals[kind] = pct
                         hit = pct < r["thr"]
                 except Exception as e:
                     texts[kind] = "캡처 실패"
                     continue
+                if not hit:
+                    watch.clear(kind)
                 if hit and rule_binding(r) and time.time() - last[kind] >= float(r["interval"]):
                     hits.append(kind)
+            auto = self.cfg.get("auto_recover", True)
+            if auto:
+                why = watch.on_reading(time.time(), vals)
+                if why:
+                    self.recover_input(why)
             for kind in hits:
                 if self.busy.locked() or not self.can_auto_send():
                     break
@@ -1248,6 +1334,11 @@ class App:
                     self._last_heal_log[kind] = time.time()
                     self.log({"hp": "체력", "mp": "마력", "dark": "시력"}[kind]
                              + f" 회복 키를 눌렀습니다 ({texts.get(kind, '')})")
+                if auto and kind in vals:
+                    why = watch.on_heal(kind, time.time(), vals[kind])
+                    if why:
+                        self.recover_input(why)
+                        break
             if time.time() - last_ui > 0.3:
                 last_ui = time.time()
                 self.ui(self.show_meters, texts)
@@ -1643,6 +1734,28 @@ class App:
         self.label(r, "ms", font=FONT_S).pack(side="left", padx=4)
         self.label(body, "회복이 가끔 안 먹으면 두 값을 늘려 보세요 (예: 100 / 120)", font=FONT_S
                    ).pack(anchor="w", pady=(2, 0))
+
+        outer, body = self.card(parent, "입력 복구", "맵 이동·끊김 대비")
+        outer.pack(fill="x", pady=(0, 10))
+        r = tk.Frame(body, bg=PANEL)
+        r.pack(fill="x", pady=2)
+        self.label(r, "자동 복구").pack(side="left", padx=(0, 8))
+        self.toggle(r, lambda: c["auto_recover"], self.setter_for(c, "auto_recover")).pack(side="left")
+        self.label(r, "복구 때 창 껐다 켜기").pack(side="left", padx=(14, 6))
+        self.toggle(r, lambda: c["recover_refocus"], self.setter_for(c, "recover_refocus")).pack(side="left")
+        r = tk.Frame(body, bg=PANEL)
+        r.pack(fill="x", pady=(6, 2))
+        self.label(r, "회복 키를").pack(side="left")
+        self.entry(r, c, "recover_presses", int, 4).pack(side="left", padx=4)
+        self.label(r, "번 눌러도 막대가 안 오르면 복구", font=FONT_S).pack(side="left")
+        r = tk.Frame(body, bg=PANEL)
+        r.pack(fill="x", pady=(6, 2))
+        self.label(r, "복구 키").pack(side="left", padx=(0, 8))
+        self.chip(r, lambda: c["recover_key"], self.setter_for(c, "recover_key"),
+                  clearable=True).pack(side="left")
+        self.button(r, "지금 복구", lambda: self.run_async(self.act_recover)).pack(side="right")
+        self.label(body, "막대가 까맣게 됐다 돌아오면(맵 이동)도 자동으로 복구해요.", font=FONT_S
+                   ).pack(anchor="w", pady=(4, 0))
 
         outer, body = self.card(parent, "로그")
         outer.pack(fill="x")
