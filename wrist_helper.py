@@ -1,6 +1,30 @@
+"""
+손목 보호 도우미 (Windows)
+
+설치:  pip install pynput pillow
+실행:  python wrist_helper.py
+
+[기능]
+- 넘락: '거는 키'를 누르면 걸 키(넘패드)들을 넘락으로 걸고, '푸는 키'를 누르면 풀어줍니다.
+- 버프: 정해진 초마다 키를 눌러줍니다. (켜고 끄는 키 / 켤 때 바로 실행)
+- 소환: 소환 키를 누르면 [마법 키 -> 이름 입력 -> Enter]를 지정한 마리 수만큼 실행하고, 끝나면 넘락을 다시 겁니다.
+- 체력·마력: 화면의 막대(체력/마력)와 어두워짐(시력)을 읽어서, 기준 아래/이상이면 지정한 키를 누릅니다.
+- 동행자 소환 + 전체마법: 실행 키(기본 Delete) 한 번으로 스킬들을 위에서부터 차례로 누릅니다.
+  (스킬 이름/키/앞 키(Shift+Z)/딜레이를 모두 직접 고칠 수 있음)
+- 화면 키패드: 마우스로 누르는 넘패드 (넘패드가 없는 키보드용).
+- 전체 켜기/끄기 단축키, 게임 창에서만 동작, 로그, 설정 자동 저장.
+
+[안전장치]
+- 자동으로 누르는 키(버프/체력/마력/시력)는 '게임 창이 맨 앞일 때만' 보냅니다.
+  (게임 창을 먼저 골라야 동작합니다)
+- 이 프로그램이 직접 보낸 키 입력은 단축키로 다시 인식하지 않습니다.
+"""
+
+import base64
 import copy
 import ctypes
 import datetime
+import io
 import json
 import os
 import queue
@@ -8,17 +32,22 @@ import sys
 import threading
 import time
 import tkinter as tk
+from tkinter import messagebox
 
 from pynput import keyboard
 
 try:
-    from PIL import ImageGrab
-except Exception:
+    from PIL import Image, ImageGrab
+except Exception:  # Pillow가 없으면 화면을 읽는 기능(체력/마력 감시, 경험치 미터기)만 꺼집니다
+    Image = None
     ImageGrab = None
 
 IS_WIN = sys.platform == "win32"
 APP_NAME = "WristHelper"
 
+# ---------------------------------------------------------------------
+#  색상 / 글꼴
+# ---------------------------------------------------------------------
 BG = "#1b1e25"
 PANEL = "#262a33"
 CARD = "#323843"
@@ -33,6 +62,10 @@ FONT_B = ("맑은 고딕", 10, "bold")
 FONT_S = ("맑은 고딕", 9)
 FONT_T = ("맑은 고딕", 14, "bold")
 
+
+# ---------------------------------------------------------------------
+#  키 테이블 (vk -> 이름 / 스캔코드 / 확장키 여부)
+# ---------------------------------------------------------------------
 KEYS = {}
 
 
@@ -70,55 +103,53 @@ _k(0x21, "PgUp", 0x49, True)
 _k(0x22, "PgDn", 0x51, True)
 _k(0x2D, "Insert", 0x52, True)
 _k(0x2E, "Delete", 0x53, True)
+_k(0xBD, "-", 0x0C)
+_k(0xBB, "=", 0x0D)
+_k(0xDB, "[", 0x1A)
+_k(0xDD, "]", 0x1B)
+_k(0xDC, "₩", 0x2B)
+_k(0xBA, ";", 0x27)
+_k(0xDE, "'", 0x28)
+_k(0xBC, ",", 0x33)
+_k(0xBE, ".", 0x34)
+_k(0xBF, "/", 0x35)
+_k(0xC0, "`", 0x29)
 for _i, _sc in enumerate([0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44, 0x57, 0x58]):
     _k(0x70 + _i, f"F{_i + 1}", _sc)
-_k(0xA0, "Shift", 0x2A)
+_k(0xA0, "왼쪽 Shift", 0x2A)
 _k(0xA1, "오른쪽 Shift", 0x36)
-_k(0xA2, "Ctrl", 0x1D)
+_k(0xA2, "왼쪽 Ctrl", 0x1D)
 _k(0xA3, "오른쪽 Ctrl", 0x1D, True)
-_k(0xA4, "Alt", 0x38)
+_k(0xA4, "왼쪽 Alt", 0x38)
 _k(0xA5, "오른쪽 Alt", 0x38, True)
 
 VK_NUMLOCK = 0x90
 NUMPAD_VKS = set(range(0x60, 0x70))
-NUMPAD_CHOICES = [
-    (0x60, "키패드 0"), (0x61, "키패드 1"), (0x62, "키패드 2"), (0x63, "키패드 3"),
-    (0x64, "키패드 4"), (0x65, "키패드 5"), (0x66, "키패드 6"), (0x67, "키패드 7"),
-    (0x68, "키패드 8"), (0x69, "키패드 9"), (0x6F, "키패드 /"), (0x6A, "키패드 *"),
-    (0x6D, "키패드 -"), (0x6B, "키패드 +"), (0x6E, "키패드 ."),
-]
-CTRL_VKS = {0x11, 0xA2, 0xA3}
-SHIFT_VKS = {0x10, 0xA0, 0xA1}
-ALT_VKS = {0x12, 0xA4, 0xA5}
-MOD_VKS = CTRL_VKS | SHIFT_VKS | ALT_VKS | {0x5B, 0x5C}
-
-SEND_LOCK = threading.Lock()
-
-
-def normalize_mod(vk):
-    if vk in CTRL_VKS:
-        return 0xA3 if vk == 0xA3 else 0xA2
-    if vk in SHIFT_VKS:
-        return 0xA1 if vk == 0xA1 else 0xA0
-    if vk in ALT_VKS:
-        return 0xA5 if vk == 0xA5 else 0xA4
-    return vk
+GENERIC_MODS = {0x10, 0x11, 0x12}
+MOD_VKS = {0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C} | GENERIC_MODS
+MOD_CHOICES = [(0, "수식키 없음"), (0xA2, "왼쪽 Ctrl +"), (0xA3, "오른쪽 Ctrl +"),
+               (0xA0, "왼쪽 Shift +"), (0xA4, "왼쪽 Alt +")]
 
 
 def key_name(vk):
-    vk = normalize_mod(vk)
     return KEYS.get(vk, {}).get("name") or f"VK{vk:02X}"
 
 
 def fmt_binding(b):
     if not b:
         return ""
-    mods = []
-    for m in b.get("mods", []):
-        nm = normalize_mod(m)
-        if nm not in mods:
-            mods.append(nm)
-    return " + ".join([key_name(m) for m in mods] + [key_name(b["vk"])])
+    return " + ".join([key_name(m) for m in b.get("mods", [])] + [key_name(b["vk"])])
+
+
+_SHORT = {0xA0: "Shift", 0xA1: "RShift", 0xA2: "Ctrl", 0xA3: "RCtrl", 0xA4: "Alt", 0xA5: "RAlt"}
+
+
+def short_binding(b):
+    """Shift+Z 처럼 짧게 표시"""
+    if not b:
+        return ""
+    return "+".join([_SHORT.get(m, key_name(m)) for m in b.get("mods", [])]
+                    + [_SHORT.get(b["vk"], key_name(b["vk"]))])
 
 
 def key_to_vk(key):
@@ -128,9 +159,14 @@ def key_to_vk(key):
     return vk
 
 
+# ---------------------------------------------------------------------
+#  Windows 키 입력 (SendInput, 스캔코드 방식 = 실제 키보드와 같은 방식)
+# ---------------------------------------------------------------------
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
 KEYEVENTF_SCANCODE = 0x0008
+
 _ULONG_PTR = ctypes.POINTER(ctypes.c_ulong)
 
 
@@ -167,9 +203,9 @@ def _send(vk, scan, flags):
 
 
 def key_event(vk, up):
+    """키 하나를 누르거나(up=False) 뗍니다."""
     if not IS_WIN:
         return False
-    vk = normalize_mod(vk)
     try:
         if vk == VK_NUMLOCK:
             flags = KEYEVENTF_EXTENDEDKEY | (KEYEVENTF_KEYUP if up else 0)
@@ -182,16 +218,14 @@ def key_event(vk, up):
                 flags |= KEYEVENTF_EXTENDEDKEY
             if up:
                 flags |= KEYEVENTF_KEYUP
-            ok = _send(0, info["scan"], flags)
-            if vk in NUMPAD_VKS:
-                _send(vk, 0, KEYEVENTF_KEYUP if up else 0)
-            return ok
+            return _send(0, info["scan"], flags)
         return _send(vk, 0, KEYEVENTF_KEYUP if up else 0)
     except Exception:
         return False
 
 
 def force_up(vk):
+    """게임에 '눌린 채'로 남아 있을 수 있는 키를 확실히 뗍니다. (스캔코드 + 가상키)"""
     key_event(vk, True)
     if IS_WIN and vk != VK_NUMLOCK:
         try:
@@ -200,26 +234,40 @@ def force_up(vk):
             pass
 
 
-def send_binding(b, hold=0.04):
+def type_char(ch):
+    """글자 하나를 유니코드 방식으로 입력합니다. (한글 이름 입력용)"""
+    if not IS_WIN:
+        return
+    try:
+        _send(0, ord(ch), KEYEVENTF_UNICODE)
+        _send(0, ord(ch), KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)
+    except Exception:
+        pass
+
+
+def send_binding(b, hold=0.03, lead=0.05):
+    """(수식키 + 키) 조합을 한 번 누릅니다. 수식키를 먼저 누르고 잠깐 뒤 키를 누릅니다."""
     if not b:
         return
-    mods = []
-    for m in b.get("mods", []):
-        nm = normalize_mod(m)
-        if nm not in mods:
-            mods.append(nm)
-    with SEND_LOCK:
-        try:
-            for m in mods:
-                key_event(m, False)
-            if mods:
-                time.sleep(0.025)
-            key_event(b["vk"], False)
-            time.sleep(hold)
-            key_event(b["vk"], True)
-        finally:
-            for m in reversed(mods):
-                force_up(m)
+    mods = [m for m in b.get("mods", []) if m not in GENERIC_MODS]
+    for m in mods:
+        key_event(m, False)
+    if mods:
+        time.sleep(lead)
+    key_event(b["vk"], False)
+    time.sleep(hold)
+    key_event(b["vk"], True)
+    if mods:
+        time.sleep(0.03)
+    for m in reversed(mods):
+        key_event(m, True)
+
+
+def rule_binding(r):
+    """체력/마력/시력 규칙에서 '수식키 + 키' 조합"""
+    if not r.get("vk"):
+        return None
+    return {"vk": r["vk"], "mods": [r["mod"]] if r.get("mod") else []}
 
 
 def numlock_is_on():
@@ -237,12 +285,9 @@ def numlock_tap():
     key_event(VK_NUMLOCK, True)
 
 
-def _ensure_numlock_on(step):
-    if not numlock_is_on():
-        numlock_tap()
-        time.sleep(step)
-
-
+# ---------------------------------------------------------------------
+#  창 목록 / 게임 창 확인 / 창 껐다 켜기
+# ---------------------------------------------------------------------
 _u32_ready = False
 
 
@@ -270,6 +315,7 @@ def _window_title(u, hwnd):
 
 
 def list_windows():
+    """보이는 창들의 [(hwnd, 제목)]"""
     if not IS_WIN:
         return []
     out = []
@@ -313,6 +359,7 @@ def find_hwnd(title):
 
 
 def refocus_game(title):
+    """알트탭으로 바탕화면에 나갔다 오는 것과 비슷한 효과 (게임이 눌린 키 상태를 초기화)"""
     if not IS_WIN or not title:
         return False
     try:
@@ -323,14 +370,17 @@ def refocus_game(title):
         shell = u.GetShellWindow()
         if shell:
             u.SwitchToThisWindow(shell, True)
-            time.sleep(0.15)
+            time.sleep(0.2)
         u.SwitchToThisWindow(hwnd, True)
-        time.sleep(0.2)
+        time.sleep(0.25)
         return True
     except Exception:
         return False
 
 
+# ---------------------------------------------------------------------
+#  화면 읽기 (체력/마력 막대, 어두워짐)
+# ---------------------------------------------------------------------
 def grab(bbox):
     if ImageGrab is None:
         raise RuntimeError("Pillow(ImageGrab)가 없습니다")
@@ -340,54 +390,58 @@ def grab(bbox):
         return ImageGrab.grab(bbox=tuple(bbox)).convert("RGB")
 
 
-def _is_green_digit(r, g, b):
-    return (g - max(r, b)) >= 18 and g >= 65
+def snap_encode(img):
+    """가득 찼을 때 찍은 막대 사진을 글자로 저장(설정 파일에 넣기 위해)"""
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, "PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def _is_black_bg(r, g, b, thr=48):
-    return max(r, g, b) <= thr
+def snap_decode(s):
+    return Image.open(io.BytesIO(base64.b64decode(s))).convert("RGB")
 
 
-def bar_ratio_by_color(img, kind, invert=False):
-    """
-    초록 숫자를 제외한 영역에서 빨강(HP)/파랑(MP) 게이지 잔량 비율(0~1)을 계산한다.
-    """
+def bar_percent(img, snap, tol=35, min_bright=80):
+    """가득 찼을 때 찍어 둔 사진(snap)과 지금 모습을 세로줄별로 비교해서 막대가 얼마나 남았는지(0~100).
+    막대 색이나 줄어드는 방향(왼쪽부터/오른쪽부터)과 상관없이 '찍어 둔 모습과 같은 줄'만 셉니다.
+    어두운 칸(테두리·빈 칸)과 초록 숫자 글자는 판단에 쓰지 않습니다."""
+    if img.size != snap.size:
+        return None
     w, h = img.size
-    if w <= 0 or h <= 0:
-        return 0.0
-    px = img.load()
-
-    y_start = 1 if h > 4 else 0
-    y_end = h - 1 if h > 4 else h
-    col_ratios = []
-
+    a, b = img.load(), snap.load()
+    t2 = tol * tol
+    state = []
     for x in range(w):
-        colored = 0
-        black = 0
-        for y in range(y_start, y_end):
-            r, g, b = px[x, y][:3]
-            if _is_green_digit(r, g, b):
+        valid = match = 0
+        for y in range(h):
+            r0, g0, b0 = b[x, y]
+            if max(r0, g0, b0) < min_bright:
                 continue
-            if _is_black_bg(r, g, b):
-                black += 1
+            if g0 > r0 + 8 and g0 > b0 + 8:
                 continue
-            if kind == "hp":
-                if r >= 90 and (r - b) >= 35:
-                    colored += 1
-            else:
-                if b >= 85 and (b - r) >= 20:
-                    colored += 1
-        total = colored + black
-        if total > 0:
-            col_ratios.append(colored / total)
+            r1, g1, b1 = a[x, y][:3]
+            if g1 > r1 + 8 and g1 > b1 + 8:
+                continue
+            valid += 1
+            if (r1 - r0) ** 2 + (g1 - g0) ** 2 + (b1 - b0) ** 2 <= t2:
+                match += 1
+        state.append(None if valid < 2 else (match * 2 > valid))
+    for x in range(w):                     # 판단할 게 없던 줄은 가까운 줄과 같게
+        if state[x] is None:
+            for d in range(1, w):
+                for xx in (x - d, x + d):
+                    if 0 <= xx < w and state[xx] is not None:
+                        state[x] = state[xx]
+                        break
+                if state[x] is not None:
+                    break
+    if all(s is None for s in state):
+        return None
+    return sum(1 for s in state if s) * 100 / w
 
-    if not col_ratios:
-        return 0.0
-    ratio = max(0.0, min(1.0, sum(col_ratios) / len(col_ratios)))
-    return (1.0 - ratio) if invert else ratio
 
-
-def dark_stats(img, cols=16, rows=7, thr=50):
+def dark_stats(img, cols=16, rows=7, thr=30):
+    """영역을 cols x rows 칸으로 나눠 중앙 픽셀이 거의 검정인 칸의 수 (검정 칸, 전체 칸)"""
     w, h = img.size
     px = img.load()
     dark = 0
@@ -400,6 +454,9 @@ def dark_stats(img, cols=16, rows=7, thr=50):
     return dark, cols * rows
 
 
+# ---------------------------------------------------------------------
+#  설정
+# ---------------------------------------------------------------------
 def app_dir():
     base = os.environ.get("APPDATA") or os.path.expanduser("~")
     folder = os.path.join(base, APP_NAME)
@@ -408,59 +465,47 @@ def app_dir():
 
 
 def _bind(vk, mods=None):
-    norm_mods = []
-    for m in (mods or []):
-        nm = normalize_mod(m)
-        if nm not in norm_mods:
-            norm_mods.append(nm)
-    return {"vk": vk, "mods": norm_mods}
+    return {"vk": vk, "mods": list(mods or [])}
 
 
 def _rule(thr, interval):
-    return {"on": True, "region": None, "ref": None, "key": None,
-            "thr": thr, "interval": interval, "invert": False}
-
-
-def _skill(label, key_vk):
-    return {"label": label, "key": _bind(key_vk) if key_vk else None}
+    return {"on": True, "region": None, "snap": None, "mod": 0xA2, "vk": None,
+            "thr": thr, "interval": interval}
 
 
 DEFAULT = {
     "game_title": "",
     "only_in_game": True,
     "topmost": False,
-    "lock_trigger": _bind(0x6D),
-    "unlock_trigger": _bind(0x6B),
+    "lock_trigger": _bind(0x6D),            # 키패드 -
+    "unlock_trigger": _bind(0x6B),          # 키패드 +
     "lock_keys": [0x61, 0x63, 0x64, 0x67, 0x68, 0x69],
     "refocus": True,
     "step_ms": 150,
-    "buff_toggle": _bind(0x6F),
+    "buff_toggle": _bind(0x6F),             # 키패드 /
     "buff_now": True,
     "buffs": [{"on": False, "key": None, "sec": 600} for _ in range(12)],
-    "monitor_toggle": _bind(0x6A),
+    "monitor_toggle": _bind(0x6A),          # 키패드 *
     "rules": {"hp": _rule(70, 0.2), "mp": _rule(50, 1.0), "dark": _rule(80, 0.3)},
-    "companion": {
-        "on": True,
-        "hold_ms": 40,
-        "trigger": _bind(0x2E),
-        "skills": {
-            "paryeok": _skill("파력무참", ord("I")),
-            "gwihon": _skill("귀혼추혼소", ord("X")),
-            "summon": _skill("동행자 소환", 0x78),
-            "power": _skill("공력증강", ord("2")),
-            "baekho": _skill("백호의희원첨", ord("D")),
-            "aoe": _skill("전체마법", 0x77),
-        },
-        "delays": {
-            "after_paryeok": 300,
-            "after_gwihon": 300,
-            "after_summon": 100,
-            "after_power": 300,
-            "after_baekho": 100,
-        },
+    "summon": {"magic": None, "interval": 0.1, "name": "",
+               "trigger": _bind(0x6E), "count": 6, "relock": True},
+    "all_on": _bind(0x2D),                  # Insert
+    "all_off": _bind(0x24),                 # Home
+    "all_lock": True,                       # 전체 켜기/끄기에 넘락 걸기/풀기도 포함
+    "combo": {
+        "on": True, "hold": 40, "relock": True,   # relock: 스킬이 다 나간 뒤 넘락 다시 걸기
+        "trigger": _bind(0x2E),             # Delete
+        "pre": _bind(0x5A, [0xA0]),         # Shift+Z
+        "pre_delay": 100,
+        "skills": [
+            {"name": "파력무참", "key": _bind(0x4C), "pre": True, "delay": 300},
+            {"name": "귀혼추혼소", "key": _bind(0x58), "pre": True, "delay": 300},
+            {"name": "동행자 소환", "key": _bind(0x78), "pre": False, "delay": 100},
+            {"name": "공력증강", "key": _bind(0x32), "pre": False, "delay": 300},
+            {"name": "백호의희원첨", "key": _bind(0x44), "pre": True, "delay": 100},
+            {"name": "전체마법", "key": _bind(0x77), "pre": False, "delay": 0},
+        ],
     },
-    "all_on": _bind(0x2D),
-    "all_off": _bind(0x24),
 }
 
 
@@ -486,17 +531,28 @@ def load_cfg():
     while len(buffs) < 12:
         buffs.append({"on": False, "key": None, "sec": 600})
     cfg["buffs"] = buffs[:12]
+    skills = cfg["combo"]["skills"]
+    while len(skills) < 6:
+        skills.append(copy.deepcopy(DEFAULT["combo"]["skills"][len(skills)]))
+    cfg["combo"]["skills"] = skills[:6]
+    for k in ("exp", "glyphs", "maps", "map_region", "meter_open"):   # 없앤 경험치 미터기 설정
+        cfg.pop(k, None)
+    for kind, r in cfg["rules"].items():
+        old = r.pop("key", None)                  # 예전 설정(키 한 칸) -> 수식키 + 키
+        r.pop("ref", None)
+        if old and not r.get("vk"):
+            r["vk"] = old.get("vk")
+            mods = old.get("mods") or []
+            r["mod"] = mods[0] if mods else 0xA2        # 예전엔 수식키 없이 저장 -> Ctrl + 키패드로
+        if kind != "dark" and r.get("region") and not r.get("snap"):
+            r["region"] = None                    # 예전 방식으로 지정한 막대는 다시 지정해야 함
+            cfg["_recal"] = True
     return cfg
 
 
-def _safe_float(val, default):
-    try:
-        v = float(val)
-        return v if v > 0 else default
-    except Exception:
-        return default
-
-
+# ---------------------------------------------------------------------
+#  화면 영역 지정 (마우스로 드래그)
+# ---------------------------------------------------------------------
 class RegionPicker(tk.Toplevel):
     def __init__(self, master, on_done, hint):
         super().__init__(master)
@@ -517,6 +573,7 @@ class RegionPicker(tk.Toplevel):
         except tk.TclError:
             pass
         self.attributes("-topmost", True)
+        self.x0, self.y0 = x0, y0
         self.cv = tk.Canvas(self, bg="black", highlightthickness=0, cursor="crosshair")
         self.cv.pack(fill="both", expand=True)
         self.cv.create_text(w // 2, 60, text=hint + "   (취소: Esc)", fill="white",
@@ -546,13 +603,19 @@ class RegionPicker(tk.Toplevel):
         x1, y1 = self.start[0], self.start[1]
         x2, y2 = e.x_root, e.y_root
         box = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
-        self._finish(None if (box[2] - box[0] < 3 or box[3] - box[1] < 2) else box)
+        if box[2] - box[0] < 3 or box[3] - box[1] < 2:
+            self._finish(None)
+        else:
+            self._finish(box)
 
     def _finish(self, box):
         self.destroy()
         self.on_done(box)
 
 
+# ---------------------------------------------------------------------
+#  키 지정 칩 (눌러서 다음에 누르는 키로 바꿈)
+# ---------------------------------------------------------------------
 class KeyChip(tk.Frame):
     def __init__(self, master, app, getter, setter, mods=False, numpad_only=False,
                  empty="키 지정", style="blue", clearable=False):
@@ -561,7 +624,7 @@ class KeyChip(tk.Frame):
         self.mods, self.numpad_only = mods, numpad_only
         self.empty, self.style = empty, style
         self.btn = tk.Button(self, command=self.start, relief="flat", bd=0, font=FONT_B,
-                             padx=8, pady=3, cursor="hand2")
+                             padx=10, pady=3, cursor="hand2")
         self.btn.pack(side="left")
         if clearable:
             tk.Button(self, text="×", command=self.clear, relief="flat", bd=0, font=FONT,
@@ -590,6 +653,75 @@ class KeyChip(tk.Frame):
         self.refresh()
 
 
+# ---------------------------------------------------------------------
+#  화면 키패드
+# ---------------------------------------------------------------------
+def make_noactivate(win):
+    """창을 눌러도 게임 창에서 포커스를 빼앗지 않게 합니다 (화면 키패드용)"""
+    if not IS_WIN:
+        return
+    try:
+        win.update_idletasks()
+        u = ctypes.windll.user32
+        u.GetParent.argtypes = [ctypes.c_void_p]
+        u.GetParent.restype = ctypes.c_void_p
+        u.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        u.GetWindowLongW.restype = ctypes.c_long
+        u.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+        hwnd = u.GetParent(win.winfo_id()) or win.winfo_id()
+        style = u.GetWindowLongW(hwnd, -20)
+        u.SetWindowLongW(hwnd, -20, style | 0x08000000 | 0x00000080)   # NOACTIVATE | TOOLWINDOW
+    except Exception:
+        pass
+
+
+class KeypadWindow(tk.Toplevel):
+    """마우스로 누르는 화면 키패드 (넘패드가 없는 키보드용). 누르고 있는 동안 키가 눌립니다."""
+
+    LAYOUT = [  # (글자, vk, 줄, 칸, 세로칸, 가로칸)
+        ("Num", 0x90, 0, 0, 1, 1), ("/", 0x6F, 0, 1, 1, 1), ("*", 0x6A, 0, 2, 1, 1),
+        ("-", 0x6D, 0, 3, 1, 1),
+        ("7", 0x67, 1, 0, 1, 1), ("8", 0x68, 1, 1, 1, 1), ("9", 0x69, 1, 2, 1, 1),
+        ("+", 0x6B, 1, 3, 2, 1),
+        ("4", 0x64, 2, 0, 1, 1), ("5", 0x65, 2, 1, 1, 1), ("6", 0x66, 2, 2, 1, 1),
+        ("1", 0x61, 3, 0, 1, 1), ("2", 0x62, 3, 1, 1, 1), ("3", 0x63, 3, 2, 1, 1),
+        ("0", 0x60, 4, 0, 1, 2), (".", 0x6E, 4, 2, 1, 1),
+    ]
+
+    def __init__(self, master):
+        super().__init__(master)
+        self.title("키패드")
+        self.configure(bg=BG)
+        try:
+            self.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        self.resizable(False, False)
+        for text, vk, r, c, rs, cs in self.LAYOUT:
+            b = tk.Button(self, text=text, font=FONT_B, bg=CARD, fg=FG, activebackground=BLUE,
+                          activeforeground="#04142b", relief="flat", bd=0, width=4, cursor="hand2")
+            b.grid(row=r, column=c, rowspan=rs, columnspan=cs, sticky="nsew", padx=3, pady=3,
+                   ipady=10)
+            b.bind("<ButtonPress-1>", lambda e, v=vk: self._down(v))
+            b.bind("<ButtonRelease-1>", lambda e, v=vk: self._up(v))
+        tk.Label(self, text="누르고 있는 동안 키가 눌립니다 (Num = 넘락 한 번)", bg=BG, fg=DIM,
+                 font=FONT_S).grid(row=5, column=0, columnspan=4, pady=(2, 8))
+        make_noactivate(self)
+
+    def _down(self, vk):
+        if vk != VK_NUMLOCK:
+            key_event(vk, False)
+
+    def _up(self, vk):
+        if vk == VK_NUMLOCK:
+            numlock_tap()
+        else:
+            key_event(vk, True)
+
+
+# ---------------------------------------------------------------------
+#  메인 앱
+# ---------------------------------------------------------------------
 class App:
     def __init__(self, root):
         self.root = root
@@ -599,8 +731,7 @@ class App:
 
         self.pressed = set()
         self.capture_req = None
-        self.lock_busy = threading.Lock()
-        self.comp_busy = threading.Lock()
+        self.busy = threading.Lock()
         self.q = queue.Queue()
         self.log_lock = threading.Lock()
         self.log_text = None
@@ -615,12 +746,17 @@ class App:
         self._last_heal_log = {}
         self.alive = True
         self.collapsed = False
+        self.keypad = None
+        self._snap_cache = {}
+        self.pre_btns = []
+        self.pre_delay_label = None
 
         self._build_ui()
         self._apply_topmost()
 
+        kwargs = {"win32_event_filter": self._win_filter} if IS_WIN else {}
         self.listener = keyboard.Listener(on_press=self._on_press,
-                                          on_release=self._on_release)
+                                          on_release=self._on_release, **kwargs)
         self.listener.daemon = True
         self.listener.start()
 
@@ -628,8 +764,11 @@ class App:
         self.root.after(30000, self._autosave)
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         if not self.cfg["game_title"]:
-            self.log("먼저 '창 고르기'로 게임 창을 골라 주세요.")
+            self.log("먼저 '창 고르기'로 게임 창을 골라 주세요. (자동 키 입력은 게임 창이 앞일 때만 동작합니다)")
+        if self.cfg.pop("_recal", False):
+            self.log("체력/마력 막대 인식 방식이 바뀌었어요. 가득 찼을 때 '막대 지정'을 다시 해 주세요.")
 
+    # ------------------------------------------------------------ 공통
     def ui(self, fn, *a):
         self.q.put((fn, a))
 
@@ -643,8 +782,7 @@ class App:
                     print("UI error:", e)
         except queue.Empty:
             pass
-        if self.alive:
-            self.root.after(50, self._pump)
+        self.root.after(50, self._pump)
 
     def log(self, msg):
         line = f"{datetime.datetime.now():%H:%M:%S} {msg}"
@@ -677,8 +815,7 @@ class App:
 
     def _autosave(self):
         self.save()
-        if self.alive:
-            self.root.after(30000, self._autosave)
+        self.root.after(30000, self._autosave)
 
     def _on_close(self):
         self.alive = False
@@ -691,31 +828,38 @@ class App:
             pass
         self.root.destroy()
 
+    # ------------------------------------------------------------ 게임 창 / 권한
     def hotkeys_allowed(self):
         if not self.cfg["only_in_game"] or not self.cfg["game_title"]:
             return True
         return game_focused(self.cfg["game_title"])
 
     def can_auto_send(self):
+        """자동 입력은 게임 창을 골랐고, 그 창이 맨 앞일 때만"""
         title = self.cfg["game_title"]
         if not title:
             if time.time() - self._warned_game > 10:
                 self._warned_game = time.time()
-                self.log("게임 창을 먼저 골라 주세요.")
+                self.log("게임 창을 먼저 골라 주세요. (고르기 전에는 자동 입력을 보내지 않습니다)")
             return False
         return game_focused(title)
 
-    def run_task(self, gate, fn, *a):
+    def run_async(self, fn, *a):
         def worker():
-            if not gate.acquire(blocking=False):
+            if not self.busy.acquire(blocking=False):
                 return
             try:
                 fn(*a)
             except Exception as e:
                 self.log(f"오류: {e}")
             finally:
-                gate.release()
+                self.busy.release()
         threading.Thread(target=worker, daemon=True).start()
+
+    # ------------------------------------------------------------ 키보드 리스너
+    def _win_filter(self, msg, data):
+        # 이 프로그램(또는 다른 프로그램)이 보낸 가짜 키 입력은 단축키로 처리하지 않음
+        return not (data.flags & 0x10)
 
     def begin_capture(self, done, cancel, mods, numpad_only):
         old = self.capture_req
@@ -723,15 +867,6 @@ class App:
             self.ui(old["cancel"])
         self.capture_req = {"done": done, "cancel": cancel, "mods": mods,
                             "numpad_only": numpad_only}
-
-    def _active_mods(self):
-        mods = []
-        for vk in self.pressed:
-            if vk in MOD_VKS:
-                nm = normalize_mod(vk)
-                if nm not in mods:
-                    mods.append(nm)
-        return sorted(mods)
 
     def _on_press(self, key):
         vk = key_to_vk(key)
@@ -751,9 +886,11 @@ class App:
             if vk in MOD_VKS:
                 return
             if cap["numpad_only"] and vk not in NUMPAD_VKS:
-                self.log("넘패드 키를 눌러 주세요.")
+                self.log("넘패드 키를 눌러 주세요. (NumLock이 켜진 상태에서)")
                 return
-            mods = self._active_mods() if cap["mods"] else []
+            mods = []
+            if cap["mods"]:
+                mods = sorted(v for v in self.pressed if v in MOD_VKS and v not in GENERIC_MODS)
             self.capture_req = None
             self.ui(cap["done"], {"vk": vk, "mods": mods})
             return
@@ -766,22 +903,20 @@ class App:
             self.pressed.discard(vk)
 
     def _match(self, b, vk):
-        if not b or b["vk"] != vk:
-            return False
-        req = {normalize_mod(m) for m in b.get("mods", [])}
-        cur = {normalize_mod(m) for m in self._active_mods()}
-        return req <= cur
+        return bool(b) and b["vk"] == vk and set(b.get("mods", [])) <= self.pressed
 
     def _handle_hotkeys(self, vk):
         c = self.cfg
         if not self.hotkeys_allowed():
             return
         if self._match(c["lock_trigger"], vk):
-            self.run_task(self.lock_busy, self.act_lock)
+            self.run_async(self.act_lock)
         elif self._match(c["unlock_trigger"], vk):
-            self.run_task(self.lock_busy, self.act_unlock)
-        elif self._match(c["companion"]["trigger"], vk) and c["companion"]["on"]:
-            self.run_task(self.comp_busy, self.act_companion)
+            self.run_async(self.act_unlock)
+        elif self._match(c["summon"]["trigger"], vk):
+            self.run_async(self.act_summon)
+        elif c["combo"]["on"] and self._match(c["combo"]["trigger"], vk):
+            self.run_async(self.act_combo)
         elif self._match(c["buff_toggle"], vk):
             self.ui(self.toggle_buff)
         elif self._match(c["monitor_toggle"], vk):
@@ -791,85 +926,100 @@ class App:
         elif self._match(c["all_off"], vk):
             self.ui(self.all_off)
 
-    def act_lock(self):
+    # ------------------------------------------------------------ 동작: 넘락 / 소환
+    def act_lock(self, refocus=None, clean=True):
+        """refocus: None이면 설정값 사용 / clean: 걸기 전에 눌림 상태를 먼저 풀지 여부
+        (소환 뒤 빠르게 다시 걸 때는 clean=False로 걸린 키가 끊기지 않게 함)"""
         keys = list(self.cfg["lock_keys"])
         if not keys:
-            self.log("걸 키가 없습니다.")
+            self.log("걸 키가 없습니다. '+ 키 추가'로 넘패드 키를 넣어 주세요.")
             return
-        step = max(0.04, _safe_float(self.cfg["step_ms"], 150) / 1000)
-        if self.cfg["refocus"]:
-            refocus_game(self.cfg["game_title"])
+        step = max(0.03, self.cfg["step_ms"] / 1000)
+        refocused = False
+        if self.cfg["refocus"] if refocus is None else refocus:
+            refocused = refocus_game(self.cfg["game_title"])
             time.sleep(step)
-        with SEND_LOCK:
-            _ensure_numlock_on(step)
-            for vk in keys:
-                key_event(vk, False)
-                time.sleep(step)
+        if not numlock_is_on():
             numlock_tap()
             time.sleep(step)
-            for vk in keys:
-                key_event(vk, True)
-                time.sleep(step)
+        if clean:
+            for vk in keys:             # 남아 있을지 모르는 눌림 상태 정리
+                force_up(vk)
+            time.sleep(step)
+        for vk in keys:                 # 1) 걸 키를 누르고
+            key_event(vk, False)
+            time.sleep(step)
+        numlock_tap()                   # 2) NumLock을 꺼서
+        time.sleep(step)
+        for vk in keys:                 # 3) 키를 뗀다 (게임은 아직 눌린 걸로 앎)
+            key_event(vk, True)
+            time.sleep(step)
+        numlock_tap()                   # 4) NumLock을 다시 켬 (불 들어옴)
+        time.sleep(step)
         self.locked = True
-        self.log("넘락을 걸었습니다. (끄기 전까지 유지)")
+        self.log("넘락을 걸었습니다." + (" (게임 창을 한 번 껐다 켰습니다)" if refocused else ""))
 
     def act_unlock(self):
         keys = list(self.cfg["lock_keys"])
-        step = max(0.04, _safe_float(self.cfg["step_ms"], 150) / 1000)
+        step = max(0.03, self.cfg["step_ms"] / 1000)
+        refocused = False
         if self.cfg["refocus"]:
-            refocus_game(self.cfg["game_title"])
+            refocused = refocus_game(self.cfg["game_title"])
             time.sleep(step)
-        with SEND_LOCK:
-            for vk in keys:
-                force_up(vk)
-                time.sleep(0.03)
+        if not numlock_is_on():
+            numlock_tap()
+            time.sleep(step)
+        for vk in keys:
+            force_up(vk)
+            time.sleep(0.02)
         self.locked = False
-        self.log("넘락을 풀었습니다.")
+        self.log("넘락을 풀었습니다." + (" (게임 창을 한 번 껐다 켰습니다)" if refocused else ""))
 
-    def act_companion(self):
-        if not self.can_auto_send():
-            self.log("동행자 소환: 게임 창이 맨 앞일 때만 실행됩니다.")
+    def act_summon(self):
+        s = self.cfg["summon"]
+        if not s["magic"]:
+            self.log("소환: 마법 키를 먼저 지정해 주세요.")
             return
-        comp = copy.deepcopy(self.cfg["companion"])
-        hold = max(0.02, _safe_float(comp["hold_ms"], 40) / 1000)
-        d = comp["delays"]
-        sk = comp["skills"]
-
-        def run_skill(key_name_id, after_ms):
-            item = sk[key_name_id]
-            if item["key"]:
-                self.log(f"[소환] {item['label']} -> {fmt_binding(item['key'])}")
-                send_binding(item["key"], hold=hold)
-            time.sleep(max(0.02, _safe_float(after_ms, 100) / 1000))
-
-        run_skill("paryeok", d["after_paryeok"])
-        run_skill("gwihon", d["after_gwihon"])
-        run_skill("summon", d["after_summon"])
-        run_skill("power", d["after_power"])
-        run_skill("baekho", d["after_baekho"])
-        if sk["aoe"]["key"]:
-            self.log(f"[소환] {sk['aoe']['label']} -> {fmt_binding(sk['aoe']['key'])}")
-            send_binding(sk["aoe"]["key"], hold=hold)
-        self.log("동행자 소환 + 전체마법 완료")
+        name = s["name"]
+        n = max(1, int(s["count"]))
+        iv = max(0.02, float(s["interval"]))
+        if self.locked:
+            self.act_unlock()
+        for _ in range(n):
+            send_binding(s["magic"])
+            time.sleep(iv)
+            for ch in name:
+                type_char(ch)
+                time.sleep(0.02)
+            time.sleep(iv)
+            send_binding(_bind(0x0D))
+            time.sleep(iv)
+        self.log(f"소환 {n}마리 완료 ({name})")
+        if s["relock"]:
+            self.act_lock()
 
     def test_key(self, b):
         if not b:
             self.log("키를 먼저 지정해 주세요.")
             return
-        self.log(f"2초 뒤에 {fmt_binding(b)} 키를 누릅니다.")
+        self.log("2초 뒤에 키를 누릅니다. 게임 창을 앞에 두세요.")
         time.sleep(2)
         if self.can_auto_send():
             send_binding(b)
-            self.log(f"키 시험 완료: {fmt_binding(b)}")
+            self.log(f"키 시험: {fmt_binding(b)}")
         else:
             self.log("게임 창이 앞에 없어서 키를 보내지 않았습니다.")
 
+    # ------------------------------------------------------------ 버프 / 감시 (백그라운드)
     def toggle_buff(self):
         self.buff_on = not self.buff_on
-        if self.buff_on and not (self.buff_thread and self.buff_thread.is_alive()):
-            self.buff_thread = threading.Thread(target=self.buff_loop, daemon=True)
-            self.buff_thread.start()
-        self.log("버프를 켰습니다." if self.buff_on else "버프를 껐습니다.")
+        if self.buff_on:
+            if not (self.buff_thread and self.buff_thread.is_alive()):
+                self.buff_thread = threading.Thread(target=self.buff_loop, daemon=True)
+                self.buff_thread.start()
+            self.log("버프를 켰습니다.")
+        else:
+            self.log("버프를 껐습니다.")
         self.refresh_run_state()
 
     def toggle_monitor(self):
@@ -879,15 +1029,29 @@ class App:
                 self.log("Pillow가 없어서 감시를 켤 수 없습니다.")
                 self.mon_on = False
             elif not any(r["on"] and r["region"] for r in self.cfg["rules"].values()):
-                self.log("지정된 감시 영역이 없습니다.")
+                self.log("지정된 감시 영역이 없습니다. '막대 지정'을 먼저 해 주세요.")
                 self.mon_on = False
-            elif not (self.mon_thread and self.mon_thread.is_alive()):
-                self.mon_thread = threading.Thread(target=self.monitor_loop, daemon=True)
-                self.mon_thread.start()
-        self.log("체력·마력·시력 감시를 켰습니다." if self.mon_on else "체력·마력·시력 감시를 껐습니다.")
+            else:
+                if not (self.mon_thread and self.mon_thread.is_alive()):
+                    self.mon_thread = threading.Thread(target=self.monitor_loop, daemon=True)
+                    self.mon_thread.start()
+                self.log("체력·마력 감시를 켰습니다.")
+        else:
+            self.log("체력·마력 감시를 껐습니다.")
         self.refresh_run_state()
 
     def all_on(self):
+        self.run_async(self.act_all_on)
+
+    def act_all_on(self):
+        """넘락 걸기 -> 버프 켜기 -> 체력·마력 감시 켜기 (차례로)"""
+        if self.cfg["all_lock"]:
+            self.act_lock()
+        self.ui(self._start_auto)
+        self.log("전체 켜기" + (": 넘락 → 버프 → 체력·마력 감시" if self.cfg["all_lock"]
+                              else ": 버프 → 체력·마력 감시"))
+
+    def _start_auto(self):
         if not self.buff_on:
             self.toggle_buff()
         if not self.mon_on:
@@ -898,95 +1062,81 @@ class App:
             self.toggle_buff()
         if self.mon_on:
             self.toggle_monitor()
+        if self.cfg["all_lock"]:
+            self.run_async(self.act_unlock)
 
     def buff_loop(self):
         due = {}
-        last_skip_log = 0.0
         while self.buff_on:
-            try:
-                now = time.time()
-                buffs = copy.deepcopy(self.cfg["buffs"])
-                buff_now = bool(self.cfg.get("buff_now", True))
-                for i, row in enumerate(buffs):
-                    if row["on"] and row["key"] and i not in due:
-                        due[i] = now if buff_now else now + _safe_float(row["sec"], 600)
-                for i in list(due.keys()):
-                    row = buffs[i]
-                    if not (row["on"] and row["key"]):
-                        due.pop(i, None)
+            now = time.time()
+            for i, row in enumerate(self.cfg["buffs"]):
+                if row["on"] and row["key"] and i not in due:
+                    due[i] = now if self.cfg["buff_now"] else now + max(1, row["sec"])
+            for i in sorted(due):
+                row = self.cfg["buffs"][i]
+                if not (row["on"] and row["key"]):
+                    due.pop(i, None)
+                    continue
+                if time.time() >= due[i]:
+                    if self.busy.locked() or not self.can_auto_send():
+                        due[i] = time.time() + 1
                         continue
-                    if now >= due[i]:
-                        if not self.can_auto_send():
-                            if now - last_skip_log > 5:
-                                last_skip_log = now
-                                self.log("[버프] 게임 창 비활성으로 보류")
-                            due[i] = now + 1
-                            continue
-                        send_binding(row["key"])
-                        due[i] = time.time() + _safe_float(row["sec"], 600)
-                        time.sleep(0.15)
-            except Exception as e:
-                self.log(f"[버프] 루프 오류: {e}")
+                    send_binding(row["key"])
+                    due[i] = time.time() + max(1, float(row["sec"]))
+                    time.sleep(0.15)
             time.sleep(0.2)
 
     def monitor_loop(self):
         last = {"mp": 0.0, "hp": 0.0, "dark": 0.0}
         last_ui = 0.0
-        last_skip_log = 0.0
         while self.mon_on:
-            try:
-                texts = {}
-                hits = []
-                rules = copy.deepcopy(self.cfg["rules"])
-                now = time.time()
-                for kind in ("hp", "mp", "dark"):
-                    r = rules[kind]
-                    if not (r["on"] and r["region"]):
-                        continue
-                    try:
-                        img = grab(r["region"])
-                        if kind == "dark":
-                            d, t = dark_stats(img)
-                            pct_dark = d * 100 / t
-                            texts[kind] = f"검정 {pct_dark:.0f}%"
-                            hit = pct_dark > _safe_float(r["thr"], 80)
-                        else:
-                            pct = bar_ratio_by_color(img, kind, invert=bool(r.get("invert", False))) * 100
-                            texts[kind] = f"{pct:.0f}%"
-                            hit = pct < _safe_float(r["thr"], 50)
-                    except Exception as e:
-                        texts[kind] = "캡처 실패"
-                        if now - last_skip_log > 5:
-                            last_skip_log = now
-                            self.log(f"[감시] {kind} 캡처 오류: {e}")
-                        continue
-                    if hit and r["key"] and now - last[kind] >= _safe_float(r["interval"], 0.3):
-                        hits.append(kind)
-                for kind in hits:
-                    r = rules[kind]
-                    if not self.can_auto_send():
-                        if time.time() - last_skip_log > 5:
-                            last_skip_log = time.time()
-                            self.log(f"[감시] 게임 창 비활성으로 {kind.upper()} 키 보류")
-                        continue
-                    send_binding(r["key"])
-                    last[kind] = time.time()
-                    if time.time() - self._last_heal_log.get(kind, 0) > 3:
-                        self._last_heal_log[kind] = time.time()
-                        self.log(f"{kind.upper()} 회복 키({fmt_binding(r['key'])}) 입력 ({texts.get(kind, '')})")
-                if time.time() - last_ui > 0.3:
-                    last_ui = time.time()
-                    self.ui(self.show_meters, texts)
-            except Exception as e:
-                self.log(f"[감시] 루프 오류: {e}")
-            time.sleep(0.12)
+            texts = {}
+            hits = []
+            for kind in ("mp", "hp", "dark"):          # 마력 -> 체력 -> 시력 순
+                r = self.cfg["rules"][kind]
+                if not (r["on"] and r["region"]):
+                    continue
+                try:
+                    img = grab(r["region"])
+                    if kind == "dark":
+                        d, t = dark_stats(img)
+                        texts[kind] = f"검정 {d}/{t}"
+                        hit = d * 100 / t > r["thr"]
+                    else:
+                        snap = self.get_snap(kind, r)
+                        pct = bar_percent(img, snap) if snap is not None else None
+                        if pct is None:
+                            texts[kind] = "다시 지정 필요"
+                            continue
+                        texts[kind] = f"{pct:.0f}%"
+                        hit = pct < r["thr"]
+                except Exception as e:
+                    texts[kind] = "캡처 실패"
+                    continue
+                if hit and rule_binding(r) and time.time() - last[kind] >= float(r["interval"]):
+                    hits.append(kind)
+            for kind in hits:
+                if self.busy.locked() or not self.can_auto_send():
+                    break
+                r = self.cfg["rules"][kind]
+                send_binding(rule_binding(r))
+                last[kind] = time.time()
+                if time.time() - self._last_heal_log.get(kind, 0) > 3:
+                    self._last_heal_log[kind] = time.time()
+                    self.log({"hp": "체력", "mp": "마력", "dark": "시력"}[kind]
+                             + f" 회복 키를 눌렀습니다 ({texts.get(kind, '')})")
+            if time.time() - last_ui > 0.3:
+                last_ui = time.time()
+                self.ui(self.show_meters, texts)
+            time.sleep(0.1)
         self.ui(self.show_meters, {})
 
-    def card(self, parent, title, hint=""):
+    # ------------------------------------------------------------ UI 부품
+    def card(self, parent, title, hint="", title_fg=FG):
         outer = tk.Frame(parent, bg=BG)
         head = tk.Frame(outer, bg=BG)
         head.pack(fill="x")
-        tk.Label(head, text=title, bg=BG, fg=FG, font=FONT_B).pack(side="left")
+        tk.Label(head, text=title, bg=BG, fg=title_fg, font=FONT_B).pack(side="left")
         if hint:
             tk.Label(head, text=hint, bg=BG, fg=DIM, font=FONT_S).pack(side="right")
         body = tk.Frame(outer, bg=PANEL, padx=10, pady=8)
@@ -995,8 +1145,8 @@ class App:
 
     def button(self, parent, text, cmd, bg=CARD, fg=FG, **kw):
         return tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg, activebackground=bg,
-                         activeforeground=fg, relief="flat", bd=0, font=FONT_B, padx=8,
-                         pady=3, cursor="hand2", **kw)
+                         activeforeground=fg, relief="flat", bd=0, font=FONT_B, padx=10,
+                         pady=4, cursor="hand2", **kw)
 
     def toggle(self, parent, getter, setter, on="켬", off="끔"):
         b = tk.Button(parent, relief="flat", bd=0, font=FONT_B, width=4, cursor="hand2")
@@ -1004,7 +1154,8 @@ class App:
         def refresh():
             v = getter()
             b.config(text=on if v else off, bg=GREEN if v else CARD,
-                     fg="#08210f" if v else DIM, activebackground=GREEN if v else CARD)
+                     fg="#08210f" if v else DIM,
+                     activebackground=GREEN if v else CARD)
 
         def click():
             setter(not getter())
@@ -1032,13 +1183,18 @@ class App:
         return tk.Entry(parent, textvariable=var, width=width, bg=CARD, fg=FG,
                         insertbackground=FG, relief="flat", justify="center", font=FONT)
 
+    def label(self, parent, text, fg=DIM, font=FONT, **kw):
+        return tk.Label(parent, text=text, bg=parent["bg"], fg=fg, font=font, **kw)
+
     def setter_for(self, d, key):
         return lambda v: d.__setitem__(key, v)
 
+    # ------------------------------------------------------------ UI 구성
     def _build_ui(self):
         c = self.cfg
         root = self.root
 
+        # ---- 머리글
         head = tk.Frame(root, bg=BG)
         head.pack(fill="x", padx=14, pady=(10, 6))
         tk.Label(head, text="손목 보호 도우미", bg=BG, fg=FG, font=FONT_T).pack(side="left")
@@ -1054,7 +1210,10 @@ class App:
                                     on="단축키: 게임 창에서만", off="단축키: 어디서나")
         self.only_btn.config(width=18)
         self.only_btn.pack(side="right", padx=4)
+        self.keypad_btn = self.button(head, "키패드 열기", self.open_keypad)
+        self.keypad_btn.pack(side="right", padx=4)
 
+        # ---- 본문 (3열)
         self.body = tk.Frame(root, bg=BG)
         self.body.pack(fill="both", expand=True, padx=14)
         left = tk.Frame(self.body, bg=BG)
@@ -1068,19 +1227,23 @@ class App:
         self._build_mid(mid)
         self._build_right(right)
 
+        # ---- 아래 실행 줄
         self.bottom = tk.Frame(root, bg=BG)
         self.bottom.pack(fill="x", padx=14, pady=(10, 12))
         self.button(self.bottom, "지금 실행 (넘락 걸기)",
-                    lambda: self.run_task(self.lock_busy, self.act_lock), bg=YELLOW, fg="#2b1d00"
+                    lambda: self.run_async(self.act_lock), bg=YELLOW, fg="#2b1d00"
                     ).pack(side="left", fill="x", expand=True, ipady=8, padx=(0, 8))
         self.button(self.bottom, "전체 켜기", self.all_on, bg=GREEN, fg="#08210f"
                     ).pack(side="left", ipady=8, padx=2)
         self.chip(self.bottom, lambda: c["all_on"], self.setter_for(c, "all_on"),
-                  style="dark", clearable=True).pack(side="left", padx=(2, 10))
+                  style="dark", empty="키 지정", clearable=True).pack(side="left", padx=(2, 10))
         self.button(self.bottom, "전체 끄기", self.all_off, bg=RED, fg="#ffffff"
                     ).pack(side="left", ipady=8, padx=2)
         self.chip(self.bottom, lambda: c["all_off"], self.setter_for(c, "all_off"),
-                  style="dark", clearable=True).pack(side="left", padx=2)
+                  style="dark", empty="키 지정", clearable=True).pack(side="left", padx=2)
+        self.label(self.bottom, "넘락 포함").pack(side="left", padx=(14, 4))
+        self.toggle(self.bottom, lambda: c["all_lock"], self.setter_for(c, "all_lock")
+                    ).pack(side="left")
 
     def _set_topmost(self, v):
         self.cfg["topmost"] = v
@@ -1109,48 +1272,249 @@ class App:
 
     def refresh_run_state(self):
         on = self.buff_on or self.mon_on
-        parts = [p for p, flag in (("버프", self.buff_on), ("감시", self.mon_on)) if flag]
+        parts = []
+        if self.buff_on:
+            parts.append("버프")
+        if self.mon_on:
+            parts.append("감시")
         self.state_dot.config(text=("작동 중 (" + "·".join(parts) + ") ●") if on else "대기 중 ●",
                               fg=GREEN if on else DIM)
         self.buff_run_btn.config(
             text="버프 끄기  (지금 켜져 있음)" if self.buff_on else "버프 켜기  (지금 꺼져 있음)",
-            bg=GREEN if self.buff_on else CARD, fg="#08210f" if self.buff_on else FG)
+            bg=GREEN if self.buff_on else CARD, fg="#08210f" if self.buff_on else FG,
+            activebackground=GREEN if self.buff_on else CARD)
         self.mon_run_btn.config(
             text="감시 끄기  (지금 켜져 있음)" if self.mon_on else "감시 켜기  (지금 꺼져 있음)",
-            bg=GREEN if self.mon_on else CARD, fg="#08210f" if self.mon_on else FG)
+            bg=GREEN if self.mon_on else CARD, fg="#08210f" if self.mon_on else FG,
+            activebackground=GREEN if self.mon_on else CARD)
 
+    # ------------------------------------------------------------ 키패드 / 막대 읽기
+    def open_keypad(self):
+        if self.keypad is not None:
+            try:
+                if self.keypad.winfo_exists():
+                    self.keypad.lift()
+                    return
+            except Exception:
+                pass
+        self.keypad = KeypadWindow(self.root)
+
+    def get_snap(self, kind, r):
+        src = r.get("snap")
+        if not src:
+            return None
+        hit = self._snap_cache.get(kind)
+        if hit is None or hit[0] != src:
+            hit = (src, snap_decode(src))
+            self._snap_cache[kind] = hit
+        return hit[1]
+
+    def read_now(self, kind):
+        r = self.cfg["rules"][kind]
+        name = {"hp": "체력", "mp": "마력", "dark": "시력"}[kind]
+        if not r["region"]:
+            self.log("먼저 영역을 지정해 주세요.")
+            return
+        self.root.withdraw()
+
+        def go():
+            try:
+                img = grab(r["region"])
+                if kind == "dark":
+                    d, t = dark_stats(img)
+                    msg = f"검정 {d}/{t}"
+                else:
+                    snap = self.get_snap(kind, r)
+                    pct = bar_percent(img, snap) if snap is not None else None
+                    msg = "다시 지정 필요" if pct is None else f"{pct:.0f}%"
+                self.log(f"{name} 지금 읽은 값: {msg}")
+            except Exception as e:
+                self.log(f"읽기 실패: {e}")
+            self.root.deiconify()
+
+        self.root.after(300, go)
+
+    def mod_button(self, parent, d, key="mod"):
+        """누를 때마다 수식키(없음 → Ctrl → Shift → Alt …)가 바뀌는 버튼"""
+        names = dict(MOD_CHOICES)
+        b = tk.Button(parent, relief="flat", bd=0, font=FONT_B, padx=8, pady=3,
+                      cursor="hand2", bg=CARD, fg=FG, activebackground=CARD)
+
+        def click():
+            vals = [v for v, _ in MOD_CHOICES]
+            cur = d.get(key, 0)
+            i = vals.index(cur) if cur in vals else 0
+            d[key] = vals[(i + 1) % len(vals)]
+            b.config(text=names[d[key]])
+
+        b.config(text=names.get(d.get(key, 0), "수식키 없음"), command=click)
+        return b
+
+    # ------------------------------------------------------------ 동행자 소환 + 전체마법
+    def act_combo(self):
+        c = self.cfg["combo"]
+        if not c["on"]:
+            return
+        hold = max(0.005, float(c["hold"]) / 1000)
+        skills = c["skills"]
+        done = []
+        for i, sk in enumerate(skills):
+            if not sk["key"]:
+                continue
+            if sk["pre"] and c["pre"]:
+                send_binding(c["pre"], hold=hold)
+                time.sleep(max(0, int(c["pre_delay"])) / 1000)
+            send_binding(sk["key"], hold=hold)
+            done.append(sk["name"])
+            if i < len(skills) - 1:
+                time.sleep(max(0, int(sk["delay"])) / 1000)
+        self.log("실행: " + " → ".join(done) if done else "실행할 스킬 키가 없습니다.")
+        if c.get("relock", True) and done:
+            self.act_lock(refocus=False, clean=False)      # 걸린 키를 끊지 않고 다시 걸기
+
+    def refresh_pre_buttons(self):
+        c = self.cfg["combo"]
+        for btn, sk in self.pre_btns:
+            on = bool(sk["pre"] and c["pre"])
+            btn.config(text=short_binding(c["pre"]) if on else "—", fg=BLUE if on else DIM)
+        if self.pre_delay_label is not None:
+            self.pre_delay_label.config(text=(short_binding(c["pre"]) or "앞 키") + " 후")
+
+    def _build_combo(self, parent):
+        c = self.cfg["combo"]
+        outer, body = self.card(parent, "동행자 소환 + 전체마법",
+                                "실행 키를 누르면 위에서부터 차례로", title_fg=YELLOW)
+        outer.pack(fill="x", pady=(10, 0))
+        self.pre_btns = []
+        self.pre_delay_label = None
+
+        r = tk.Frame(body, bg=PANEL)
+        r.pack(fill="x", pady=(0, 6))
+        self.toggle(r, lambda: c["on"], self.setter_for(c, "on"), on="사용", off="사용 안 함"
+                    ).pack(side="left")
+        self.label(r, "누름 유지").pack(side="left", padx=(12, 4))
+        self.entry(r, c, "hold", int, 5).pack(side="left")
+        self.label(r, "ms", font=FONT_S).pack(side="left", padx=4)
+
+        r = tk.Frame(body, bg=PANEL)
+        r.pack(fill="x", pady=2)
+        self.label(r, "실행 키").pack(side="left", padx=(0, 8))
+        self.chip(r, lambda: c["trigger"], self.setter_for(c, "trigger"), mods=True,
+                  clearable=True).pack(side="left")
+
+        r = tk.Frame(body, bg=PANEL)
+        r.pack(fill="x", pady=2)
+        self.label(r, "스킬이 다 나가면 넘락 다시 걸기").pack(side="left", padx=(0, 8))
+        self.toggle(r, lambda: c["relock"], self.setter_for(c, "relock")).pack(side="left")
+
+        r = tk.Frame(body, bg=PANEL)
+        r.pack(fill="x", pady=2)
+        self.label(r, "앞에 누를 키").pack(side="left", padx=(0, 8))
+        self.chip(r, lambda: c["pre"],
+                  lambda b: (c.__setitem__("pre", b), self.refresh_pre_buttons()),
+                  mods=True, style="dark", clearable=True).pack(side="left")
+
+        name_labels = []
+        for sk in c["skills"]:
+            line = tk.Frame(body, bg=PANEL)
+            line.pack(fill="x", pady=2)
+            nv = tk.StringVar(value=sk["name"])
+            lbl_holder = {}
+
+            def on_name(*_, sk=sk, nv=nv, lbl_holder=lbl_holder):
+                sk["name"] = nv.get()
+                if "lbl" in lbl_holder:
+                    lbl_holder["lbl"].config(text=nv.get()[:6] + " 후")
+
+            nv.trace_add("write", on_name)
+            tk.Entry(line, textvariable=nv, width=13, bg=CARD, fg=FG, insertbackground=FG,
+                     relief="flat", font=FONT).pack(side="left", ipady=3)
+            self.chip(line, lambda sk=sk: sk["key"], self.setter_for(sk, "key"), mods=True,
+                      style="dark", empty="키 지정").pack(side="left", padx=6)
+            pb = tk.Button(line, relief="flat", bd=0, font=FONT_S, bg=PANEL, activebackground=PANEL,
+                           cursor="hand2", width=9)
+
+            def toggle_pre(sk=sk):
+                sk["pre"] = not sk["pre"]
+                self.refresh_pre_buttons()
+
+            pb.config(command=toggle_pre)
+            pb.pack(side="right")
+            self.pre_btns.append((pb, sk))
+            name_labels.append((sk, lbl_holder))
+
+        tk.Label(body, text="딜레이 (ms)", bg=PANEL, fg=BLUE, font=FONT_B).pack(anchor="w", pady=(10, 0))
+        tk.Label(body, text="앞 키가 표시된 스킬은 그 스킬 앞에 앞 키를 먼저 누릅니다 ('— 표시'는 안 누름)",
+                 bg=PANEL, fg=DIM, font=FONT_S, wraplength=330, justify="left").pack(anchor="w")
+        grid = tk.Frame(body, bg=PANEL)
+        grid.pack(fill="x", pady=(6, 0))
+        cells = [(sk, h) for sk, h in name_labels[:2]] + ["pre"] + \
+                [(sk, h) for sk, h in name_labels[2:5]]
+        for idx, item in enumerate(cells):
+            cell = tk.Frame(grid, bg=PANEL)
+            cell.grid(row=idx // 3, column=idx % 3, padx=4, pady=3, sticky="w")
+            if item == "pre":
+                self.pre_delay_label = tk.Label(cell, text="", bg=PANEL, fg=DIM, font=FONT_S)
+                self.pre_delay_label.pack(side="left", padx=(0, 4))
+                self.entry(cell, c, "pre_delay", int, 5).pack(side="left")
+            else:
+                sk, holder = item
+                lbl = tk.Label(cell, text=sk["name"][:6] + " 후", bg=PANEL, fg=DIM, font=FONT_S)
+                lbl.pack(side="left", padx=(0, 4))
+                holder["lbl"] = lbl
+                self.entry(cell, sk, "delay", int, 5).pack(side="left")
+        self.refresh_pre_buttons()
+
+    # ---- 왼쪽 열
     def _build_left(self, parent):
         c = self.cfg
+
         outer, body = self.card(parent, "게임 창")
-        outer.pack(fill="x", pady=(0, 8))
-        self.game_label = tk.Label(body, text=c["game_title"] or "고르지 않음", bg=PANEL, fg=FG, font=FONT)
+        outer.pack(fill="x", pady=(0, 10))
+        self.game_label = self.label(body, c["game_title"] or "고르지 않음", fg=FG)
         self.game_label.pack(side="left")
         self.button(body, "창 고르기", self.pick_window).pack(side="right")
 
         outer, body = self.card(parent, "작동 키", "거는 키 · 푸는 키")
-        outer.pack(fill="x", pady=(0, 8))
+        outer.pack(fill="x", pady=(0, 10))
         r1 = tk.Frame(body, bg=PANEL)
         r1.pack(fill="x", pady=2)
-        tk.Label(r1, text="거는 키", bg=PANEL, fg=DIM, font=FONT).pack(side="left", padx=(0, 8))
-        self.chip(r1, lambda: c["lock_trigger"], self.setter_for(c, "lock_trigger")).pack(side="left")
+        self.label(r1, "거는 키").pack(side="left", padx=(0, 8))
+        self.chip(r1, lambda: c["lock_trigger"], self.setter_for(c, "lock_trigger"),
+                  numpad_only=False).pack(side="left")
         r2 = tk.Frame(body, bg=PANEL)
         r2.pack(fill="x", pady=2)
-        tk.Label(r2, text="푸는 키", bg=PANEL, fg=DIM, font=FONT).pack(side="left", padx=(0, 8))
+        self.label(r2, "푸는 키").pack(side="left", padx=(0, 8))
         self.chip(r2, lambda: c["unlock_trigger"], self.setter_for(c, "unlock_trigger"),
                   clearable=True).pack(side="left")
-        self.button(r2, "지금 풀기", lambda: self.run_task(self.lock_busy, self.act_unlock)).pack(side="right")
+        self.button(r2, "지금 풀기", lambda: self.run_async(self.act_unlock)
+                    ).pack(side="right")
 
         outer, body = self.card(parent, "걸 키", "눌러서 변경 · × 로 삭제")
-        outer.pack(fill="x", pady=(0, 8))
+        outer.pack(fill="x", pady=(0, 10))
         self.lock_frame = tk.Frame(body, bg=PANEL)
         self.lock_frame.pack(fill="x")
         self.rebuild_lockkeys()
 
+        outer, body = self.card(parent, "속도", "각 단계 사이 기다리는 시간")
+        outer.pack(fill="x", pady=(0, 10))
+        r = tk.Frame(body, bg=PANEL)
+        r.pack(fill="x", pady=2)
+        self.label(r, "걸기 전에 게임 창 껐다 켜기").pack(side="left", padx=(0, 8))
+        self.toggle(r, lambda: c["refocus"], self.setter_for(c, "refocus")).pack(side="left")
+        r = tk.Frame(body, bg=PANEL)
+        r.pack(fill="x", pady=(6, 2))
+        self.label(r, "단계 대기").pack(side="left", padx=(0, 8))
+        self.entry(r, c, "step_ms", int, 6).pack(side="left")
+        self.label(r, "ms  (걸리지 않으면 300~500으로 늘려 보세요)", font=FONT_S
+                   ).pack(side="left", padx=6)
+
         outer, body = self.card(parent, "로그")
         outer.pack(fill="x")
-        self.log_text = tk.Text(body, height=10, width=42, bg="#14161c", fg=FG, relief="flat",
+        self.log_text = tk.Text(body, height=8, width=44, bg="#14161c", fg=FG, relief="flat",
                                 font=("Consolas", 9), wrap="word", state="disabled")
         self.log_text.pack(fill="x")
+        self.button(body, "로그 복사", self.copy_log).pack(anchor="e", pady=(6, 0))
 
     def rebuild_lockkeys(self):
         for w in self.lock_frame.winfo_children():
@@ -1161,14 +1525,18 @@ class App:
             cell = tk.Frame(self.lock_frame, bg=CARD)
             cell.grid(row=row, column=col, padx=3, pady=3, sticky="ew")
             tk.Button(cell, text=key_name(vk), command=lambda i=idx: self.replace_lockkey(i),
-                      relief="flat", bd=0, font=FONT_B, bg=CARD, fg=FG, padx=8, pady=3).pack(side="left")
+                      relief="flat", bd=0, font=FONT_B, bg=CARD, fg=FG, activebackground=CARD,
+                      padx=8, pady=4, cursor="hand2").pack(side="left")
             tk.Button(cell, text="×", command=lambda i=idx: self.remove_lockkey(i),
-                      relief="flat", bd=0, font=FONT, bg=CARD, fg=DIM, padx=4).pack(side="left")
+                      relief="flat", bd=0, font=FONT, bg=CARD, fg=DIM, activebackground=CARD,
+                      cursor="hand2").pack(side="left", padx=(0, 4))
             col += 1
             if col == 3:
                 col, row = 0, row + 1
-        tk.Button(self.lock_frame, text="+ 키 추가", command=self.add_lockkey, relief="flat",
-                  bd=0, font=FONT, bg=PANEL, fg=DIM, pady=3).grid(row=row, column=col, padx=3, pady=3)
+        add = tk.Button(self.lock_frame, text="+ 키 추가", command=self.add_lockkey, relief="flat",
+                        bd=0, font=FONT, bg=PANEL, fg=DIM, activebackground=PANEL, pady=4,
+                        cursor="hand2", highlightthickness=1, highlightbackground=CARD)
+        add.grid(row=row, column=col, padx=3, pady=3, sticky="ew")
 
     def add_lockkey(self):
         def done(b):
@@ -1176,16 +1544,23 @@ class App:
                 self.cfg["lock_keys"].append(b["vk"])
             self.rebuild_lockkeys()
         self.begin_capture(done, self.rebuild_lockkeys, False, True)
+        self.log("추가할 넘패드 키를 누르세요. (취소: Esc)")
 
     def replace_lockkey(self, idx):
         def done(b):
             self.cfg["lock_keys"][idx] = b["vk"]
             self.rebuild_lockkeys()
         self.begin_capture(done, self.rebuild_lockkeys, False, True)
+        self.log("바꿀 넘패드 키를 누르세요. (취소: Esc)")
 
     def remove_lockkey(self, idx):
         self.cfg["lock_keys"].pop(idx)
         self.rebuild_lockkeys()
+
+    def copy_log(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.log_text.get("1.0", "end"))
+        self.log("로그를 복사했습니다.")
 
     def pick_window(self):
         wins = [(h, t) for h, t in list_windows() if t != self.root.title()]
@@ -1193,7 +1568,8 @@ class App:
         top.title("게임 창 고르기")
         top.configure(bg=BG)
         top.attributes("-topmost", True)
-        lb = tk.Listbox(top, width=60, height=16, bg=PANEL, fg=FG, relief="flat", font=FONT)
+        lb = tk.Listbox(top, width=60, height=16, bg=PANEL, fg=FG, selectbackground=BLUE,
+                        relief="flat", font=FONT)
         lb.pack(padx=10, pady=10)
         for _h, t in wins:
             lb.insert("end", t)
@@ -1204,93 +1580,99 @@ class App:
                 return
             title = wins[sel[0]][1]
             self.cfg["game_title"] = title
-            self.game_label.config(text=title)
+            self.game_label.config(text=title, fg=FG)
             self.log(f"게임 창: {title}")
             top.destroy()
 
         lb.bind("<Double-Button-1>", choose)
         self.button(top, "선택", choose, bg=BLUE, fg="#04142b").pack(pady=(0, 10))
+        if not wins:
+            self.log("창 목록을 가져오지 못했습니다. (Windows에서 실행해 주세요)")
 
+    # ---- 가운데 열
     def _build_mid(self, parent):
         c = self.cfg
+
         outer, body = self.card(parent, "버프", "정해진 초마다 키 한 번")
-        outer.pack(fill="x", pady=(0, 8))
+        outer.pack(fill="x", pady=(0, 10))
         r = tk.Frame(body, bg=PANEL)
         r.pack(fill="x", pady=(0, 6))
-        tk.Label(r, text="켜고 끄는 키", bg=PANEL, fg=DIM, font=FONT).pack(side="left", padx=(0, 8))
-        self.chip(r, lambda: c["buff_toggle"], self.setter_for(c, "buff_toggle"), clearable=True).pack(side="left")
-        tk.Label(r, text="켤 때 바로", bg=PANEL, fg=DIM, font=FONT).pack(side="left", padx=(12, 6))
+        self.label(r, "켜고 끄는 키").pack(side="left", padx=(0, 8))
+        self.chip(r, lambda: c["buff_toggle"], self.setter_for(c, "buff_toggle"),
+                  clearable=True).pack(side="left")
+        self.label(r, "켤 때 바로").pack(side="left", padx=(12, 6))
         self.toggle(r, lambda: c["buff_now"], self.setter_for(c, "buff_now")).pack(side="left")
 
-        for row in c["buffs"]:
+        for i, row in enumerate(c["buffs"]):
             line = tk.Frame(body, bg=PANEL)
             line.pack(fill="x", pady=2)
-            self.toggle(line, lambda row=row: row["on"], self.setter_for(row, "on")).pack(side="left")
-            self.chip(line, lambda row=row: row["key"], self.setter_for(row, "key"),
-                      mods=True, style="dark", clearable=True).pack(side="left", padx=6)
+            self.toggle(line, lambda row=row: row["on"], self.setter_for(row, "on")
+                        ).pack(side="left")
+            ch = self.chip(line, lambda row=row: row["key"], self.setter_for(row, "key"),
+                           mods=True, style="dark", clearable=True)
+            ch.pack(side="left", padx=6)
             tk.Frame(line, bg=PANEL).pack(side="left", expand=True)
             self.entry(line, row, "sec", int, 5).pack(side="left")
-            tk.Label(line, text="초마다", bg=PANEL, fg=DIM, font=FONT_S).pack(side="left", padx=(4, 0))
+            self.label(line, "초마다", font=FONT_S).pack(side="left", padx=(4, 0))
 
         self.buff_run_btn = self.button(body, "", self.toggle_buff)
         self.buff_run_btn.pack(fill="x", pady=(8, 0), ipady=4)
 
-        comp = c["companion"]
-        outer, body = self.card(parent, "동행자 소환 + 전체마법", "실행 키·스킬 이름 수정 가능")
-        outer.pack(fill="x", pady=(8, 0))
+        s = c["summon"]
+        outer, body = self.card(parent, "소환", "누를 때만 · 마법 키 → 이름 → Enter")
+        outer.pack(fill="x")
+        r = tk.Frame(body, bg=PANEL)
+        r.pack(fill="x", pady=2)
+        self.label(r, "마법 키").pack(side="left", padx=(0, 8))
+        self.chip(r, lambda: s["magic"], self.setter_for(s, "magic"), mods=True,
+                  style="dark", clearable=True).pack(side="left")
+        tk.Frame(r, bg=PANEL).pack(side="left", expand=True)
+        self.entry(r, s, "interval", float, 5).pack(side="left")
+        self.label(r, "초 간격", font=FONT_S).pack(side="left", padx=4)
 
-        top = tk.Frame(body, bg=PANEL)
-        top.pack(fill="x", pady=(0, 4))
-        self.toggle(top, lambda: comp["on"], self.setter_for(comp, "on"), on="사용", off="끔").pack(side="left")
-        tk.Label(top, text="누름 유지", bg=PANEL, fg=DIM, font=FONT_S).pack(side="left", padx=(8, 2))
-        self.entry(top, comp, "hold_ms", int, 4).pack(side="left")
-        tk.Label(top, text="ms", bg=PANEL, fg=DIM, font=FONT_S).pack(side="left", padx=(2, 8))
-        self.button(top, "지금 실행", lambda: self.run_task(self.comp_busy, self.act_companion)).pack(side="right")
+        r = tk.Frame(body, bg=PANEL)
+        r.pack(fill="x", pady=6)
+        name_var = tk.StringVar(value=s["name"])
+        name_var.trace_add("write", lambda *_: s.__setitem__("name", name_var.get()))
+        tk.Entry(r, textvariable=name_var, width=10, bg=CARD, fg=FG, insertbackground=FG,
+                 relief="flat", font=FONT).pack(side="left", padx=(0, 8), ipady=3)
+        self.chip(r, lambda: s["trigger"], self.setter_for(s, "trigger"),
+                  clearable=True).pack(side="left")
+        tk.Frame(r, bg=PANEL).pack(side="left", expand=True)
+        self.entry(r, s, "count", int, 4).pack(side="left")
+        self.label(r, "마리", font=FONT_S).pack(side="left", padx=4)
 
-        trig = tk.Frame(body, bg=PANEL)
-        trig.pack(fill="x", pady=(0, 6))
-        tk.Label(trig, text="실행 키", bg=PANEL, fg=FG, font=FONT_B, width=12, anchor="w").pack(side="left")
-        self.chip(trig, lambda: comp["trigger"], self.setter_for(comp, "trigger"),
-                  mods=True, clearable=True).pack(side="left")
+        r = tk.Frame(body, bg=PANEL)
+        r.pack(fill="x")
+        self.label(r, "소환 키를 누르면 적어 둔 마리 수만큼 부릅니다.  끝나면 넘락", font=FONT_S
+                   ).pack(side="left")
+        self.toggle(r, lambda: s["relock"], self.setter_for(s, "relock")).pack(side="right")
 
-        order = [
-            ("paryeok", "after_paryeok", "파력 후"),
-            ("gwihon", "after_gwihon", "귀혼 후"),
-            ("summon", "after_summon", "소환 후"),
-            ("power", "after_power", "공력 후"),
-            ("baekho", "after_baekho", "백호 후"),
-            ("aoe", None, None),
-        ]
-        delays = comp["delays"]
-        for sk_key, d_key, d_label in order:
-            item = comp["skills"][sk_key]
-            row = tk.Frame(body, bg=PANEL)
-            row.pack(fill="x", pady=1)
-            nvar = tk.StringVar(value=item["label"])
-            nvar.trace_add("write", lambda *_, it=item, v=nvar: it.__setitem__("label", v.get()))
-            tk.Entry(row, textvariable=nvar, width=13, bg=CARD, fg=FG, relief="flat",
-                     font=FONT_S).pack(side="left", padx=(0, 4))
-            self.chip(row, lambda it=item: it["key"], lambda v, it=item: it.__setitem__("key", v),
-                      mods=True, style="dark", clearable=True).pack(side="left")
-            if d_key:
-                tk.Label(row, text=d_label, bg=PANEL, fg=DIM, font=FONT_S).pack(side="left", padx=(6, 2))
-                self.entry(row, delays, d_key, int, 4).pack(side="left")
-
+    # ---- 오른쪽 열
     def _build_right(self, parent):
         c = self.cfg
-        outer, body = self.card(parent, "체력·마력·시력", "Ctrl+패드 버튼 지원")
+        outer, body = self.card(parent, "체력·마력", "막대를 읽어 키 누르기")
         outer.pack(fill="x")
         r = tk.Frame(body, bg=PANEL)
         r.pack(fill="x", pady=(0, 6))
-        tk.Label(r, text="켜고 끄는 키", bg=PANEL, fg=DIM, font=FONT).pack(side="left", padx=(0, 8))
-        self.chip(r, lambda: c["monitor_toggle"], self.setter_for(c, "monitor_toggle"), clearable=True).pack(side="left")
+        self.label(r, "켜고 끄는 키").pack(side="left", padx=(0, 8))
+        self.chip(r, lambda: c["monitor_toggle"], self.setter_for(c, "monitor_toggle"),
+                  clearable=True).pack(side="left")
 
-        self._build_rule(body, "hp", "체력이 낮으면 (빨간 막대)", RED, "막대 지정", True)
-        self._build_rule(body, "mp", "마력이 낮으면 (파란 막대)", BLUE, "막대 지정", True)
+        self._build_rule(body, "hp", "체력이 낮으면 (자힐)", RED, "막대 지정", True)
+        self._build_rule(body, "mp", "마력이 낮으면 (공력증강)", BLUE, "막대 지정", True)
         self._build_rule(body, "dark", "어두워지면 (시력회복)", "#b58cff", "그림 칸 지정", False)
 
         self.mon_run_btn = self.button(body, "", self.toggle_monitor)
         self.mon_run_btn.pack(fill="x", pady=(8, 0), ipady=4)
+        tk.Label(parent, bg=BG, fg=DIM, font=FONT_S, justify="left", wraplength=330,
+                 text="막대는 '가득 찼을 때' 지정하세요. 그 모습을 기준으로 줄어든 만큼을 읽습니다 "
+                      "(왼쪽/오른쪽 어느 쪽부터 줄어도 되고, 막대 위 숫자 글자는 무시합니다).\n"
+                      "그림 칸은 채팅·소지품 칸을 빼고 지정하세요.\n"
+                      "게임 창이 맨 앞일 때만 누릅니다 (마력 → 체력 → 시력 순).\n"
+                      "게임 창을 옮기거나 해상도를 바꾸면 다시 지정해야 합니다."
+                 ).pack(anchor="w", pady=(8, 0))
+        self._build_combo(parent)
 
     def _build_rule(self, parent, kind, title, color, region_text, is_bar):
         r = self.cfg["rules"][kind]
@@ -1314,42 +1696,30 @@ class App:
             ok.config(text="지정됨 ✔" if r["region"] else "지정 안 됨",
                       fg=GREEN if r["region"] else DIM)
 
-        self.button(l2, region_text, lambda: self.pick_region(kind, is_bar, refresh_ok)).pack(side="left")
+        self.button(l2, region_text, lambda: self.pick_region(kind, is_bar, refresh_ok)
+                    ).pack(side="left")
         ok.pack(side="left", padx=6)
         refresh_ok()
-        if is_bar:
-            inv_var = tk.BooleanVar(value=bool(r.get("invert", False)))
-            inv_var.trace_add("write", lambda *_, rule=r, v=inv_var: rule.__setitem__("invert", bool(v.get())))
-            tk.Checkbutton(l2, text="반전", variable=inv_var, bg=PANEL, fg=DIM, selectcolor=CARD,
-                           activebackground=PANEL, font=FONT_S).pack(side="left")
-
-        chip = self.chip(l2, lambda: r["key"], self.setter_for(r, "key"), mods=True, style="dark",
-                         clearable=True)
-        chip.pack(side="right")
-
-        def open_ctrl_numpad():
-            menu = tk.Menu(self.root, tearoff=0, bg=PANEL, fg=FG, activebackground=BLUE,
-                           activeforeground="#04142b", font=FONT_S)
-            for vk, label in NUMPAD_CHOICES:
-                def pick(v=vk):
-                    r["key"] = _bind(v, [0xA2])
-                    chip.refresh()
-                menu.add_command(label=f"Ctrl + {label}", command=pick)
-            menu.tk_popup(ctrl_btn.winfo_rootx(), ctrl_btn.winfo_rooty() + ctrl_btn.winfo_height())
-
-        ctrl_btn = self.button(l2, "Ctrl+패드", open_ctrl_numpad, bg=CARD, fg=FG)
-        ctrl_btn.pack(side="right", padx=(0, 4))
+        keyf = tk.Frame(l2, bg=PANEL)
+        keyf.pack(side="right")
+        self.mod_button(keyf, r).pack(side="left", padx=(0, 4))
+        self.chip(keyf, lambda: ({"vk": r["vk"], "mods": []} if r.get("vk") else None),
+                  lambda b: r.__setitem__("vk", b["vk"] if b else None),
+                  mods=False, style="dark", empty="키 지정", clearable=True).pack(side="left")
 
         l3 = tk.Frame(inner, bg=PANEL)
         l3.pack(fill="x")
         self.entry(l3, r, "thr", int, 4).pack(side="left")
-        tk.Label(l3, text="% 아래면 누르고," if is_bar else "% 넘게 검으면,",
-                 bg=PANEL, fg=DIM, font=FONT_S).pack(side="left", padx=4)
+        self.label(l3, "% 아래면 누르고," if is_bar else "% 넘게 검으면,", font=FONT_S
+                   ).pack(side="left", padx=4)
         self.entry(l3, r, "interval", float, 4).pack(side="left")
-        tk.Label(l3, text="초 간격", bg=PANEL, fg=DIM, font=FONT_S).pack(side="left", padx=4)
-        self.button(l3, "키 시험", lambda: threading.Thread(target=self.test_key, args=(r["key"],), daemon=True).start()).pack(side="right")
+        self.label(l3, "초 간격", font=FONT_S).pack(side="left", padx=4)
+        self.button(l3, "키 시험", lambda: self.run_async(self.test_key, rule_binding(r))
+                    ).pack(side="right")
+        self.button(l3, "지금 읽기", lambda: self.read_now(kind)).pack(side="right", padx=6)
 
-        status = tk.Label(inner, text="감시 꺼짐", bg=PANEL, fg=DIM, font=FONT_S, anchor="w")
+        status = tk.Label(inner, text="감시 꺼짐 — 켜면 동작합니다", bg=PANEL, fg=DIM,
+                          font=FONT_S, anchor="w")
         status.pack(fill="x", pady=(4, 0))
         self.meter[kind] = (meter, status)
 
@@ -1357,19 +1727,21 @@ class App:
         for kind, (meter, status) in self.meter.items():
             if not self.mon_on:
                 meter.config(text="")
-                status.config(text="감시 꺼짐", fg=DIM)
+                status.config(text="감시 꺼짐 — 켜면 동작합니다", fg=DIM)
             elif kind in texts:
                 meter.config(text=texts[kind])
                 status.config(text="감시 중", fg=GREEN)
             else:
                 meter.config(text="")
-                status.config(text="감시 안 함", fg=DIM)
+                status.config(text="감시 안 함 (지정 안 됨/꺼짐)", fg=DIM)
 
+    # ------------------------------------------------------------ 영역 지정
     def pick_region(self, kind, is_bar, refresh_ok):
         if ImageGrab is None:
-            self.log("Pillow가 없습니다.")
+            self.log("Pillow가 없어서 화면 영역을 읽을 수 없습니다.")
             return
-        hint = "100% 기준 막대 끝까지 드래그하세요" if is_bar else "어두워지는 영역을 드래그하세요"
+        hint = ("가득 찬 막대를 드래그로 감싸세요" if is_bar
+                else "어두워짐을 확인할 화면 영역을 드래그로 감싸세요")
         self.root.withdraw()
 
         def done(box):
@@ -1382,15 +1754,18 @@ class App:
                     img = grab(box)
                     r["region"] = list(box)
                     if is_bar:
-                        pct = bar_ratio_by_color(img, kind, invert=bool(r.get("invert", False))) * 100
-                        self.log(f"{kind} 막대 지정: {tuple(box)} (현재 {pct:.0f}%)")
+                        r["snap"] = snap_encode(img)
+                        self._snap_cache.pop(kind, None)
+                        pct = bar_percent(img, snap_decode(r["snap"]))
+                        self.log(f"{'체력' if kind == 'hp' else '마력'} 막대 지정: 영역 {tuple(box)} "
+                                 f"(가득 찬 모습을 기준으로 저장, 지금 {pct:.0f}%)")
                     else:
                         d, t = dark_stats(img)
-                        self.log(f"그림 칸 지정: {tuple(box)} (검정 {d * 100 / t:.0f}%)")
+                        self.log(f"그림 칸 지정: 영역 {tuple(box)} (지금 검정 {d}/{t})")
                 except Exception as e:
                     self.log(f"영역 지정 실패: {e}")
                 refresh_ok()
-            self.root.after(300, finish)
+            self.root.after(300, finish)   # 반투명 덮개가 사라진 뒤 캡처
 
         RegionPicker(self.root, done, hint)
 
