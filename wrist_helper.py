@@ -447,10 +447,17 @@ def snap_decode(s):
     return Image.open(io.BytesIO(base64.b64decode(s))).convert("RGB")
 
 
+def _is_text(r, g, b):
+    """숫자 글자로 보이는 칸: 초록 글자, 또는 밝고 색이 거의 없는 흰색/회색 글자"""
+    if g > r + 8 and g > b + 8:
+        return True
+    return min(r, g, b) >= 150 and max(r, g, b) - min(r, g, b) <= 60
+
+
 def bar_percent(img, snap, tol=35, min_bright=80):
     """가득 찼을 때 찍어 둔 사진(snap)과 지금 모습을 세로줄별로 비교해서 막대가 얼마나 남았는지(0~100).
     막대 색이나 줄어드는 방향(왼쪽부터/오른쪽부터)과 상관없이 '찍어 둔 모습과 같은 줄'만 셉니다.
-    어두운 칸(테두리·빈 칸)과 초록 숫자 글자는 판단에 쓰지 않습니다."""
+    어두운 칸(테두리·빈 칸)과 숫자 글자(초록/흰색)는 판단에 쓰지 않습니다."""
     if img.size != snap.size:
         return None
     w, h = img.size
@@ -461,12 +468,10 @@ def bar_percent(img, snap, tol=35, min_bright=80):
         valid = match = 0
         for y in range(h):
             r0, g0, b0 = b[x, y]
-            if max(r0, g0, b0) < min_bright:
-                continue
-            if g0 > r0 + 8 and g0 > b0 + 8:
+            if max(r0, g0, b0) < min_bright or _is_text(r0, g0, b0):
                 continue
             r1, g1, b1 = a[x, y][:3]
-            if g1 > r1 + 8 and g1 > b1 + 8:
+            if _is_text(r1, g1, b1):
                 continue
             valid += 1
             if (r1 - r0) ** 2 + (g1 - g0) ** 2 + (b1 - b0) ** 2 <= t2:
@@ -564,6 +569,8 @@ def _rule(thr, interval):
             "thr": thr, "interval": interval}
 
 
+RULE_NAMES = {"hp": "체력", "mp": "마력", "shp": "소환수 체력", "smp": "소환수 마력", "dark": "시력"}
+
 DEFAULT = {
     "game_title": "",
     "only_in_game": True,
@@ -584,7 +591,9 @@ DEFAULT = {
     "buff_now": True,
     "buffs": [{"on": False, "key": None, "sec": 600} for _ in range(12)],
     "monitor_toggle": _bind(0x6A),          # 키패드 *
-    "rules": {"hp": _rule(70, 0.2), "mp": _rule(50, 1.0), "dark": _rule(80, 0.3)},
+    "smonitor_toggle": None,                # 소환수 체력·마력 감시 켜고 끄는 키
+    "rules": {"hp": _rule(70, 0.2), "mp": _rule(50, 1.0),
+              "shp": _rule(70, 0.5), "smp": _rule(40, 1.0), "dark": _rule(80, 0.3)},
     "summon": {"magic": None, "interval": 0.1, "name": "",
                "trigger": _bind(0x6E), "count": 6, "relock": True},
     "all_on": _bind(0x2D),                  # Insert
@@ -847,6 +856,8 @@ class App:
         self.mon_on = False
         self.buff_thread = None
         self.mon_thread = None
+        self.smon_on = False
+        self.smon_thread = None
         self.chips = []
         self.meter = {}
         self._warned_game = 0.0
@@ -932,6 +943,7 @@ class App:
         self.alive = False
         self.buff_on = False
         self.mon_on = False
+        self.smon_on = False
         self.save()
         try:
             self.listener.stop()
@@ -1034,6 +1046,7 @@ class App:
              lambda: self.run_async(self.act_combo)),
             (c["buff_toggle"], lambda: self.ui(self.toggle_buff)),
             (c["monitor_toggle"], lambda: self.ui(self.toggle_monitor)),
+            (c.get("smonitor_toggle"), lambda: self.ui(self.toggle_summon_monitor)),
             (c["all_on"], lambda: self.ui(self.all_on)),
             (c["all_off"], lambda: self.ui(self.all_off)),
             (c.get("recover_key"), lambda: self.run_async(self.act_recover)),
@@ -1169,16 +1182,37 @@ class App:
             if ImageGrab is None:
                 self.log("Pillow가 없어서 감시를 켤 수 없습니다.")
                 self.mon_on = False
-            elif not any(r["on"] and r["region"] for r in self.cfg["rules"].values()):
+            elif not any(self.cfg["rules"][k]["on"] and self.cfg["rules"][k]["region"]
+                         for k in ("hp", "mp", "dark")):
                 self.log("지정된 감시 영역이 없습니다. '막대 지정'을 먼저 해 주세요.")
                 self.mon_on = False
             else:
                 if not (self.mon_thread and self.mon_thread.is_alive()):
                     self.mon_thread = threading.Thread(target=self.monitor_loop, daemon=True)
                     self.mon_thread.start()
-                self.log("체력·마력 감시를 켰습니다.")
+                self.log("본캐 체력·마력 감시를 켰습니다.")
         else:
-            self.log("체력·마력 감시를 껐습니다.")
+            self.log("본캐 체력·마력 감시를 껐습니다.")
+        self.refresh_run_state()
+
+    def toggle_summon_monitor(self):
+        self.smon_on = not self.smon_on
+        if self.smon_on:
+            rules = self.cfg["rules"]
+            if ImageGrab is None:
+                self.log("Pillow가 없어서 감시를 켤 수 없습니다.")
+                self.smon_on = False
+            elif not any(rules[k]["on"] and rules[k]["region"] for k in ("shp", "smp")):
+                self.log("소환수 막대 영역이 없습니다. 소환수 정보창의 체력·마력 막대를 '막대 지정'해 주세요.")
+                self.smon_on = False
+            else:
+                if not (self.smon_thread and self.smon_thread.is_alive()):
+                    self.smon_thread = threading.Thread(target=self.monitor_loop, args=("summon",),
+                                                        daemon=True)
+                    self.smon_thread.start()
+                self.log("소환수 체력·마력 감시를 켰습니다.")
+        else:
+            self.log("소환수 체력·마력 감시를 껐습니다.")
         self.refresh_run_state()
 
     def all_on(self):
@@ -1198,8 +1232,8 @@ class App:
                      "게임 창을 맨 앞으로 가져오지 못했어요. 게임 창을 한 번 클릭해 주세요.")
         self.check_conflicts()
         self.ui(self._start_auto)
-        self.log("전체 켜기" + (": 넘락 → 버프 → 체력·마력 감시" if self.cfg["all_lock"]
-                              else ": 버프 → 체력·마력 감시"))
+        self.log("전체 켜기" + (": 넘락 → 버프 → 본캐 체력·마력 → 소환수 체력·마력" if self.cfg["all_lock"]
+                              else ": 버프 → 본캐 체력·마력 → 소환수 체력·마력"))
 
     def recover_input(self, why, force=False):
         """게임이 키 입력을 못 받는 상태일 때: 게임 창을 다시 활성화하고 걸린 키를 다시 건다.
@@ -1241,7 +1275,7 @@ class App:
         for i, row in enumerate(self.cfg["buffs"]):
             if row["on"] and row["key"] and row["key"]["vk"] in lock:
                 hits.append(f"버프 {i + 1}줄({key_name(row['key']['vk'])})")
-        for kind, name in (("hp", "체력"), ("mp", "마력"), ("dark", "시력")):
+        for kind, name in RULE_NAMES.items():
             r = self.cfg["rules"][kind]
             b = rule_binding(r)
             if r["on"] and b and b["vk"] in lock:
@@ -1257,12 +1291,17 @@ class App:
             self.toggle_buff()
         if not self.mon_on:
             self.toggle_monitor()
+        rules = self.cfg["rules"]
+        if not self.smon_on and any(rules[k]["on"] and rules[k]["region"] for k in ("shp", "smp")):
+            self.toggle_summon_monitor()
 
     def all_off(self):
         if self.buff_on:
             self.toggle_buff()
         if self.mon_on:
             self.toggle_monitor()
+        if self.smon_on:
+            self.toggle_summon_monitor()
         if self.cfg["all_lock"]:
             self.run_async(self.act_unlock)
 
@@ -1287,13 +1326,18 @@ class App:
                     time.sleep(0.15)
             time.sleep(0.2)
 
-    def monitor_loop(self):
-        last = {"mp": 0.0, "hp": 0.0, "dark": 0.0}
+    def monitor_loop(self, group="main"):
+        """group='main': 본캐 마력·체력·시력 / group='summon': 소환수 마력·체력 (각자 따로 켜고 끔)"""
+        kinds = self.MON_GROUPS[group]
+        is_on = (lambda: self.mon_on) if group == "main" else (lambda: self.smon_on)
+        last = {k: 0.0 for k in kinds}
         last_ui = 0.0
-        watch = RecoveryWatcher(presses=max(2, int(self.cfg.get("recover_presses", 6))))
-        while self.mon_on:
+        watch = (RecoveryWatcher(presses=max(2, int(self.cfg.get("recover_presses", 6))))
+                 if group == "main" else None)
+        while is_on():
             texts, hits, vals = {}, [], {}
-            for kind in ("mp", "hp", "dark"):          # 마력 -> 체력 -> 시력 순
+            present = None                      # 소환수가 나와 있는지 (소환수 체력이 3% 이상이면 있음)
+            for kind in kinds:                  # 마력 -> 체력 -> (시력) 순
                 r = self.cfg["rules"][kind]
                 if not (r["on"] and r["region"]):
                     continue
@@ -1312,14 +1356,21 @@ class App:
                         texts[kind] = f"{pct:.0f}%"
                         vals[kind] = pct
                         hit = pct < r["thr"]
-                except Exception as e:
+                        if kind == "shp":
+                            present = pct >= 3
+                except Exception:
                     texts[kind] = "캡처 실패"
                     continue
-                if not hit:
+                if not hit and watch is not None:
                     watch.clear(kind)
                 if hit and rule_binding(r) and time.time() - last[kind] >= float(r["interval"]):
                     hits.append(kind)
-            auto = self.cfg.get("auto_recover", True)
+            if group == "summon" and present is False:      # 소환수가 없거나 쓰러졌으면 누르지 않음
+                hits = []
+                for k in ("shp", "smp"):
+                    if k in texts:
+                        texts[k] = "소환수 없음"
+            auto = self.cfg.get("auto_recover", True) and watch is not None
             if auto:
                 why = watch.on_reading(time.time(), vals)
                 if why:
@@ -1332,8 +1383,7 @@ class App:
                 last[kind] = time.time()
                 if time.time() - self._last_heal_log.get(kind, 0) > 3:
                     self._last_heal_log[kind] = time.time()
-                    self.log({"hp": "체력", "mp": "마력", "dark": "시력"}[kind]
-                             + f" 회복 키를 눌렀습니다 ({texts.get(kind, '')})")
+                    self.log(f"{RULE_NAMES[kind]} 회복 키를 눌렀습니다 ({texts.get(kind, '')})")
                 if auto and kind in vals:
                     why = watch.on_heal(kind, time.time(), vals[kind])
                     if why:
@@ -1341,9 +1391,9 @@ class App:
                         break
             if time.time() - last_ui > 0.3:
                 last_ui = time.time()
-                self.ui(self.show_meters, texts)
+                self.ui(self.show_meters, texts, group)
             time.sleep(0.1)
-        self.ui(self.show_meters, {})
+        self.ui(self.show_meters, {}, group)
 
     # ------------------------------------------------------------ UI 부품
     def card(self, parent, title, hint="", title_fg=FG):
@@ -1485,12 +1535,14 @@ class App:
             self.collapse_btn.config(text="접기")
 
     def refresh_run_state(self):
-        on = self.buff_on or self.mon_on
+        on = self.buff_on or self.mon_on or self.smon_on
         parts = []
         if self.buff_on:
             parts.append("버프")
         if self.mon_on:
-            parts.append("감시")
+            parts.append("본캐")
+        if self.smon_on:
+            parts.append("소환수")
         self.state_dot.config(text=("작동 중 (" + "·".join(parts) + ") ●") if on else "대기 중 ●",
                               fg=GREEN if on else DIM)
         self.buff_run_btn.config(
@@ -1501,6 +1553,10 @@ class App:
             text="감시 끄기  (지금 켜져 있음)" if self.mon_on else "감시 켜기  (지금 꺼져 있음)",
             bg=GREEN if self.mon_on else CARD, fg="#08210f" if self.mon_on else FG,
             activebackground=GREEN if self.mon_on else CARD)
+        self.smon_run_btn.config(
+            text="소환수 감시 끄기  (지금 켜져 있음)" if self.smon_on else "소환수 감시 켜기  (지금 꺼져 있음)",
+            bg=GREEN if self.smon_on else CARD, fg="#08210f" if self.smon_on else FG,
+            activebackground=GREEN if self.smon_on else CARD)
 
     # ------------------------------------------------------------ 키패드 / 막대 읽기
     def open_keypad(self):
@@ -1525,7 +1581,7 @@ class App:
 
     def read_now(self, kind):
         r = self.cfg["rules"][kind]
-        name = {"hp": "체력", "mp": "마력", "dark": "시력"}[kind]
+        name = RULE_NAMES[kind]
         if not r["region"]:
             self.log("먼저 영역을 지정해 주세요.")
             return
@@ -1930,7 +1986,7 @@ class App:
     # ---- 오른쪽 열
     def _build_right(self, parent):
         c = self.cfg
-        outer, body = self.card(parent, "체력·마력", "막대를 읽어 키 누르기")
+        outer, body = self.card(parent, "본캐 체력·마력", "막대를 읽어 키 누르기")
         outer.pack(fill="x")
         r = tk.Frame(body, bg=PANEL)
         r.pack(fill="x", pady=(0, 6))
@@ -1938,15 +1994,29 @@ class App:
         self.chip(r, lambda: c["monitor_toggle"], self.setter_for(c, "monitor_toggle"),
                   clearable=True).pack(side="left")
 
-        self._build_rule(body, "hp", "체력이 낮으면 (자힐)", RED, "막대 지정", True)
-        self._build_rule(body, "mp", "마력이 낮으면 (공력증강)", BLUE, "막대 지정", True)
+        self._build_rule(body, "hp", "본캐 체력이 낮으면 (자힐)", RED, "막대 지정", True)
+        self._build_rule(body, "mp", "본캐 마력이 낮으면 (공력증강)", BLUE, "막대 지정", True)
         self._build_rule(body, "dark", "어두워지면 (시력회복)", "#b58cff", "그림 칸 지정", False)
 
         self.mon_run_btn = self.button(body, "", self.toggle_monitor)
         self.mon_run_btn.pack(fill="x", pady=(8, 0), ipady=4)
+
+        outer2, body2 = self.card(parent, "소환수 체력·마력", "소환수 정보창의 막대 읽기")
+        outer2.pack(fill="x", pady=(10, 0))
+        r = tk.Frame(body2, bg=PANEL)
+        r.pack(fill="x", pady=(0, 6))
+        self.label(r, "켜고 끄는 키").pack(side="left", padx=(0, 8))
+        self.chip(r, lambda: c["smonitor_toggle"], self.setter_for(c, "smonitor_toggle"),
+                  clearable=True).pack(side="left")
+        self._build_rule(body2, "shp", "소환수 체력이 낮으면", "#ff9a4d", "막대 지정", True)
+        self._build_rule(body2, "smp", "소환수 마력이 낮으면", "#4dd0e1", "막대 지정", True)
+        self.smon_run_btn = self.button(body2, "", self.toggle_summon_monitor)
+        self.smon_run_btn.pack(fill="x", pady=(8, 0), ipady=4)
         tk.Label(parent, bg=BG, fg=DIM, font=FONT_S, justify="left", wraplength=330,
                  text="막대는 '가득 찼을 때' 지정하세요. 그 모습을 기준으로 줄어든 만큼을 읽습니다 "
                       "(왼쪽/오른쪽 어느 쪽부터 줄어도 되고, 막대 위 숫자 글자는 무시합니다).\n"
+                      "소환수 막대는 소환수 정보창(이름과 빨강·파랑 막대가 나오는 곳)을 가득 찼을 때 지정하세요. "
+                      "소환수가 없거나 체력이 0%면 누르지 않습니다.\n"
                       "그림 칸은 채팅·소지품 칸을 빼고 지정하세요.\n"
                       "게임 창이 맨 앞일 때만 누릅니다 (마력 → 체력 → 시력 순).\n"
                       "게임 창을 옮기거나 해상도를 바꾸면 다시 지정해야 합니다."
@@ -2002,9 +2072,15 @@ class App:
         status.pack(fill="x", pady=(4, 0))
         self.meter[kind] = (meter, status)
 
-    def show_meters(self, texts):
-        for kind, (meter, status) in self.meter.items():
-            if not self.mon_on:
+    MON_GROUPS = {"main": ("mp", "hp", "dark"), "summon": ("smp", "shp")}
+
+    def show_meters(self, texts, group="main"):
+        on = self.mon_on if group == "main" else self.smon_on
+        for kind in self.MON_GROUPS[group]:
+            if kind not in self.meter:
+                continue
+            meter, status = self.meter[kind]
+            if not on:
                 meter.config(text="")
                 status.config(text="감시 꺼짐 — 켜면 동작합니다", fg=DIM)
             elif kind in texts:
@@ -2036,7 +2112,7 @@ class App:
                         r["snap"] = snap_encode(img)
                         self._snap_cache.pop(kind, None)
                         pct = bar_percent(img, snap_decode(r["snap"]))
-                        self.log(f"{'체력' if kind == 'hp' else '마력'} 막대 지정: 영역 {tuple(box)} "
+                        self.log(f"{RULE_NAMES[kind]} 막대 지정: 영역 {tuple(box)} "
                                  f"(가득 찬 모습을 기준으로 저장, 지금 {pct:.0f}%)")
                     else:
                         d, t = dark_stats(img)
