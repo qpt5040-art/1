@@ -732,6 +732,7 @@ class App:
         self.pressed = set()
         self.capture_req = None
         self.busy = threading.Lock()
+        self.input_lock = threading.RLock()      # 키 입력이 서로 섞이지 않게 한 번에 하나씩
         self.q = queue.Queue()
         self.log_lock = threading.Lock()
         self.log_text = None
@@ -849,7 +850,8 @@ class App:
             if not self.busy.acquire(blocking=False):
                 return
             try:
-                fn(*a)
+                with self.input_lock:
+                    fn(*a)
             except Exception as e:
                 self.log(f"오류: {e}")
             finally:
@@ -927,14 +929,17 @@ class App:
             self.ui(self.all_off)
 
     # ------------------------------------------------------------ 동작: 넘락 / 소환
-    def act_lock(self, refocus=None, clean=True):
+    def act_lock(self, refocus=None, clean=True, keys=None, quiet=False, fast=False):
         """refocus: None이면 설정값 사용 / clean: 걸기 전에 눌림 상태를 먼저 풀지 여부
-        (소환 뒤 빠르게 다시 걸 때는 clean=False로 걸린 키가 끊기지 않게 함)"""
-        keys = list(self.cfg["lock_keys"])
+        (소환 뒤 빠르게 다시 걸 때는 clean=False로 걸린 키가 끊기지 않게 함)
+        keys: 일부 키만 다시 걸 때 / quiet: 로그 생략 / fast: 단계 대기를 짧게"""
+        keys = list(self.cfg["lock_keys"]) if keys is None else list(keys)
         if not keys:
             self.log("걸 키가 없습니다. '+ 키 추가'로 넘패드 키를 넣어 주세요.")
             return
         step = max(0.03, self.cfg["step_ms"] / 1000)
+        if fast:
+            step = min(step, 0.05)
         refocused = False
         if self.cfg["refocus"] if refocus is None else refocus:
             refocused = refocus_game(self.cfg["game_title"])
@@ -957,7 +962,8 @@ class App:
         numlock_tap()                   # 4) NumLock을 다시 켬 (불 들어옴)
         time.sleep(step)
         self.locked = True
-        self.log("넘락을 걸었습니다." + (" (게임 창을 한 번 껐다 켰습니다)" if refocused else ""))
+        if not quiet:
+            self.log("넘락을 걸었습니다." + (" (게임 창을 한 번 껐다 켰습니다)" if refocused else ""))
 
     def act_unlock(self):
         keys = list(self.cfg["lock_keys"])
@@ -1005,7 +1011,7 @@ class App:
         self.log("2초 뒤에 키를 누릅니다. 게임 창을 앞에 두세요.")
         time.sleep(2)
         if self.can_auto_send():
-            send_binding(b)
+            self.send_auto(b)
             self.log(f"키 시험: {fmt_binding(b)}")
         else:
             self.log("게임 창이 앞에 없어서 키를 보내지 않았습니다.")
@@ -1047,9 +1053,34 @@ class App:
         """넘락 걸기 -> 버프 켜기 -> 체력·마력 감시 켜기 (차례로)"""
         if self.cfg["all_lock"]:
             self.act_lock()
+        self.check_conflicts()
         self.ui(self._start_auto)
         self.log("전체 켜기" + (": 넘락 → 버프 → 체력·마력 감시" if self.cfg["all_lock"]
                               else ": 버프 → 체력·마력 감시"))
+
+    def send_auto(self, b):
+        """버프/회복 키를 누름. 누른 키가 '걸 키'와 같으면 떼는 순간 걸림이 풀리므로 그 키만 바로 다시 겁니다."""
+        with self.input_lock:
+            send_binding(b)
+            if b and self.locked and b["vk"] in self.cfg["lock_keys"]:
+                self.act_lock(refocus=False, clean=False, keys=[b["vk"]], quiet=True, fast=True)
+
+    def check_conflicts(self):
+        lock = set(self.cfg["lock_keys"])
+        hits = []
+        for i, row in enumerate(self.cfg["buffs"]):
+            if row["on"] and row["key"] and row["key"]["vk"] in lock:
+                hits.append(f"버프 {i + 1}줄({key_name(row['key']['vk'])})")
+        for kind, name in (("hp", "체력"), ("mp", "마력"), ("dark", "시력")):
+            r = self.cfg["rules"][kind]
+            b = rule_binding(r)
+            if r["on"] and b and b["vk"] in lock:
+                hits.append(f"{name} 회복({key_name(b['vk'])})")
+        if hits:
+            self.log("⚠ 걸 키와 겹치는 키: " + ", ".join(hits) +
+                     " — 누를 때마다 그 키의 걸림이 풀려서, 누른 뒤 자동으로 다시 걸어 줍니다. "
+                     "가능하면 걸 키와 다른 키로 바꾸세요.")
+        return hits
 
     def _start_auto(self):
         if not self.buff_on:
@@ -1081,7 +1112,7 @@ class App:
                     if self.busy.locked() or not self.can_auto_send():
                         due[i] = time.time() + 1
                         continue
-                    send_binding(row["key"])
+                    self.send_auto(row["key"])
                     due[i] = time.time() + max(1, float(row["sec"]))
                     time.sleep(0.15)
             time.sleep(0.2)
@@ -1119,7 +1150,7 @@ class App:
                 if self.busy.locked() or not self.can_auto_send():
                     break
                 r = self.cfg["rules"][kind]
-                send_binding(rule_binding(r))
+                self.send_auto(rule_binding(r))
                 last[kind] = time.time()
                 if time.time() - self._last_heal_log.get(kind, 0) > 3:
                     self._last_heal_log[kind] = time.time()
