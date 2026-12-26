@@ -618,6 +618,7 @@ DEFAULT = {
               "shp": _rule(70, 0.5), "smp": _rule(40, 1.0), "dark": _rule(80, 0.3)},
     "all_on": _bind(0x2D),                  # Insert
     "all_off": _bind(0x24),                 # Home
+    "all_buff": True, "all_main": True, "all_summon": True,   # 전체 켜기에 포함할 기능
     "all_lock": True,                       # 전체 켜기/끄기에 넘락 걸기/풀기도 포함
 }
 
@@ -1277,9 +1278,6 @@ class App:
                      "게임 창을 맨 앞으로 가져오지 못했어요. 게임 창을 한 번 클릭해 주세요.")
         self.check_conflicts()
         self.ui(self._start_auto)
-        self.log("전체 켜기" + (": 넘락 → 버프 → 본캐 체력·마력 → 소환수 체력·마력" if self.cfg["all_lock"]
-                              else ": 버프 → 본캐 체력·마력 → 소환수 체력·마력"))
-
     def recover_input(self, why, force=False):
         """게임이 키 입력을 못 받는 상태일 때: 게임 창을 다시 활성화하고 걸린 키를 다시 건다.
         (전체 켜기를 한 번 더 누르는 것과 비슷한 효과를 자동으로)"""
@@ -1359,13 +1357,19 @@ class App:
         return hits
 
     def _start_auto(self):
-        if not self.buff_on:
+        """전체 켜기: '켬'으로 고른 것만 켜고, '끔'인 것은 켜져 있어도 끕니다."""
+        c = self.cfg
+        rules = c["rules"]
+        if c["all_buff"] != self.buff_on:
             self.toggle_buff()
-        if not self.mon_on:
+        if c["all_main"] != self.mon_on:
             self.toggle_monitor()
-        rules = self.cfg["rules"]
-        if not self.smon_on and any(rules[k]["on"] and rules[k]["region"] for k in ("shp", "smp")):
+        summon = c["all_summon"] and any(rules[k]["on"] and rules[k]["region"] for k in ("shp", "smp"))
+        if summon != self.smon_on:
             self.toggle_summon_monitor()
+        names = [n for n, on in (("버프", self.buff_on), ("본캐", self.mon_on),
+                                 ("소환수", self.smon_on)) if on]
+        self.log("지금 켜진 기능: " + ("·".join(names) or "없음"))
 
     def all_off(self):
         if self.buff_on:
@@ -1577,6 +1581,14 @@ class App:
                     ).pack(side="left", ipady=8, padx=2)
         self.chip(self.bottom, lambda: c["all_off"], self.setter_for(c, "all_off"),
                   style="dark", empty="키 지정", clearable=True).pack(side="left", padx=2)
+        pick = tk.Frame(root, bg=BG)
+        pick.pack(fill="x", padx=14, pady=(10, 0), before=self.bottom)
+        self.pick_row = pick
+        self.label(pick, "전체 켜기에 포함:", fg=FG).pack(side="left", padx=(0, 8))
+        for text, key in (("버프", "all_buff"), ("본캐 체력·마력", "all_main"),
+                          ("소환수 체력·마력", "all_summon")):
+            self.label(pick, text).pack(side="left", padx=(12, 4))
+            self.toggle(pick, lambda key=key: c[key], self.setter_for(c, key)).pack(side="left")
         self.label(self.bottom, "넘락 포함").pack(side="left", padx=(14, 4))
         self.toggle(self.bottom, lambda: c["all_lock"], self.setter_for(c, "all_lock")
                     ).pack(side="left")
@@ -1599,10 +1611,12 @@ class App:
             self.collapsed = True
             self.body.pack_forget()
             self.bottom.pack_forget()
+            self.pick_row.pack_forget()
             self.collapse_btn.config(text="펴기")
         else:
             self.collapsed = False
             self.body.pack(fill="both", expand=True, padx=14)
+            self.pick_row.pack(fill="x", padx=14, pady=(10, 0))
             self.bottom.pack(fill="x", padx=14, pady=(10, 12))
             self.collapse_btn.config(text="접기")
 
