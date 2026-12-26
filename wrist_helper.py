@@ -601,6 +601,7 @@ DEFAULT = {
     "lock_keys": [0x61, 0x63, 0x64, 0x67, 0x68, 0x69],
     "refocus": True,
     "step_ms": 150,
+    "auto_share": 40,                       # 넘락 중 자동 키(버프·회복)가 쓸 수 있는 시간 %
     "press_ms": 60,                         # 버프/회복 키를 누르고 있는 시간
     "lead_ms": 80,                          # Ctrl 같은 수식키를 먼저 누르고 기다리는 시간
     "lock_delays": {},                      # 걸 키별 대기(ms): {"97": 50, ...}
@@ -876,13 +877,11 @@ class App:
 
         self._start_workers()
         self._build_ui()
+        self.refresh_run_state()
         self._apply_topmost()
 
-        kwargs = {"win32_event_filter": self._win_filter} if IS_WIN else {}
-        self.listener = keyboard.Listener(on_press=self._on_press,
-                                          on_release=self._on_release, **kwargs)
-        self.listener.daemon = True
-        self.listener.start()
+        if IS_WIN:
+            threading.Thread(target=self._poll_keys, daemon=True).start()
 
         self._pump()
         self.root.after(30000, self._autosave)
@@ -991,6 +990,9 @@ class App:
         self.pressed = {}                      # vk -> 마지막으로 눌린 시각
         self.jobs = queue.PriorityQueue()      # 키 보내기는 전부 한 줄로 (직접 누른 동작이 먼저)
         self.pending = set()
+        self.sending = set()
+        self.urgent = threading.Event()    # 작동키가 대기/실행 중
+        self.quiet_until = 0.0             # 작동키 직후 잠깐은 자동 키를 보내지 않음
         self.seq = 0
         self.job_lock = threading.Lock()
         self.hot_q = queue.Queue()
@@ -1007,12 +1009,21 @@ class App:
             self.seq += 1
             self.jobs.put((prio, self.seq, key, fn, a))
 
+    def _hold_auto(self):
+        return self.urgent.is_set() or time.time() < self.quiet_until
+
     def run_async(self, fn, *a):
+        if fn.__name__ in ("act_lock", "act_unlock", "act_all_on"):
+            self.urgent.set()
         self._submit(0, (fn.__name__, repr(a)), fn, a)
 
     def _key_worker(self):
         while True:
-            prio, _, key, fn, a = self.jobs.get()
+            prio, seq, key, fn, a = self.jobs.get()
+            if prio and self._hold_auto():          # 후순위는 버리지 않고 다시 줄 세워 기다림
+                self.jobs.put((prio, seq, key, fn, a))
+                time.sleep(0.02)
+                continue
             with self.job_lock:
                 self.pending.discard(key)
             try:
@@ -1020,10 +1031,21 @@ class App:
                     with self.busy, self.input_lock:
                         fn(*a)
                 else:
+                    start = time.monotonic()
                     fn(*a)
-                    time.sleep(0.08)           # 자동 입력 사이에 직접 누르는 키가 들어갈 틈
+                    rest = 0.03
+                    if self.locked:    # 걸린 키 몫의 시간을 남겨 둠 (작동키가 들어오면 바로 깸)
+                        share = min(90, max(10, self.cfg["auto_share"])) / 100
+                        rest = max(rest, (time.monotonic() - start) * (1 - share) / share)
+                    self.urgent.wait(rest)
             except Exception as e:
                 self.log(f"오류: {e}")
+            if prio == 0:
+                with self.job_lock:
+                    more = any(k[0] != "auto" for k in self.pending)
+                if not more and self.urgent.is_set():
+                    self.urgent.clear()
+                    self.quiet_until = time.time() + 0.5
 
     # ------------------------------------------------------------ 키보드 리스너
     def _win_filter(self, msg, data):
@@ -1037,15 +1059,24 @@ class App:
         self.capture_req = {"done": done, "cancel": cancel, "mods": mods,
                             "numpad_only": numpad_only}
 
-    def _on_press(self, key):
-        vk = key_to_vk(key)
-        if vk is None:
-            return
-        now = time.monotonic()
-        repeat = now - self.pressed.get(vk, -9) < 1.1    # 뗌을 놓쳐도 단축키가 먹통이 되지 않게
-        self.pressed[vk] = now
-        if repeat:
-            return
+    def _poll_keys(self):
+        state = ctypes.windll.user32.GetAsyncKeyState
+        state.restype = ctypes.c_short
+        held = set()
+        while self.alive:
+            for vk in list(KEYS) + [0x5B, 0x5C]:
+                if state(vk) & 0x8000:
+                    if vk not in held:
+                        held.add(vk)
+                        if vk not in self.sending:      # 프로그램이 보낸 키는 단축키로 보지 않음
+                            self._on_press(vk)
+                elif vk in held:
+                    held.discard(vk)
+                    self.pressed.pop(vk, None)
+            time.sleep(0.01)
+
+    def _on_press(self, vk):
+        self.pressed[vk] = True
         cap = self.capture_req
         if cap is None:
             self.hot_q.put((vk, set(self.pressed)))
@@ -1254,7 +1285,7 @@ class App:
         (전체 켜기를 한 번 더 누르는 것과 비슷한 효과를 자동으로)"""
         now = time.time()
         title = self.cfg["game_title"]
-        if not title:
+        if not title or (not force and self._hold_auto()):
             return
         if not force and (now - self._last_recover < self._recover_gap or not game_focused(title)):
             return
@@ -1277,16 +1308,38 @@ class App:
 
     def send_auto(self, b):
         if b:
-            self._submit(1, ("auto", b["vk"], tuple(b.get("mods", []))), self._do_send, (b,))
+            # 순서: 0 작동키 -> 1 본캐 체력·마력·시력 -> 2 버프 -> 3 소환수 체력·마력
+            def used(kinds):
+                return any(b == rule_binding(self.cfg["rules"][k]) for k in kinds)
+
+            prio = 1 if used(("hp", "mp", "dark")) else 3 if used(("shp", "smp")) else 2
+            self._submit(prio, ("auto", b["vk"], tuple(b.get("mods", []))), self._do_send, (b,))
 
     def _do_send(self, b):
         if not game_focused(self.cfg["game_title"]):
             return
         with self.input_lock:
-            send_binding(b, hold=max(0.01, self.cfg["press_ms"] / 1000),
-                         lead=max(0.0, self.cfg["lead_ms"] / 1000))
+            mine = {b["vk"], *b.get("mods", [])}
+            self.sending |= mine
+            mods = [m for m in b.get("mods", []) if m not in GENERIC_MODS]
+            for m in mods:
+                key_event(m, False)
+            aborted = self.urgent.wait(max(0.0, self.cfg["lead_ms"] / 1000)) if mods else self.urgent.is_set()
+            if not aborted:
+                key_event(b["vk"], False)
+                time.sleep(max(0.01, self.cfg["press_ms"] / 1000))
+                key_event(b["vk"], True)
+            for m in reversed(mods):
+                key_event(m, True)
+            if aborted:                             # 못 보낸 키는 작동키 뒤에 다시 보냄
+                time.sleep(0.02)
+                self.sending -= mine
+                self.send_auto(b)
+                return
             if self.locked and b["vk"] in self.cfg["lock_keys"]:
                 self.act_lock(refocus=False, clean=False, keys=[b["vk"]], quiet=True, fast=True)
+            time.sleep(0.02)
+            self.sending -= mine
 
     def check_conflicts(self):
         lock = set(self.cfg["lock_keys"])
@@ -1411,7 +1464,7 @@ class App:
             if time.time() - last_ui > 0.3:
                 last_ui = time.time()
                 self.ui(self.show_meters, texts, group)
-            time.sleep(0.1)
+            time.sleep(0.25)
         self.ui(self.show_meters, {}, group)
 
     # ------------------------------------------------------------ UI 부품
@@ -1695,6 +1748,12 @@ class App:
         self.label(r, "ms", font=FONT_S).pack(side="left", padx=4)
         self.label(body, "회복이 가끔 안 먹으면 두 값을 늘려 보세요 (예: 100 / 120)", font=FONT_S
                    ).pack(anchor="w", pady=(2, 0))
+
+        r = tk.Frame(body, bg=PANEL)
+        r.pack(fill="x", pady=(6, 2))
+        self.label(r, "넘락 중 자동 키 비율").pack(side="left", padx=(0, 8))
+        self.entry(r, c, "auto_share", int, 4).pack(side="left")
+        self.label(r, "%  (낮을수록 걸린 키 우선)", font=FONT_S).pack(side="left", padx=4)
 
         outer, body = self.card(parent, "입력 복구", "맵 이동·끊김 대비")
         outer.pack(fill="x", pady=(0, 10))
